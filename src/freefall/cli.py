@@ -1597,8 +1597,58 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _running_apps() -> list[tuple[str, str]]:
-    """(bundle file name, name macOS shows) for each running app; empty off
-    macOS or without AppKit."""
+    """(executable/bundle name, shown title) for each running app."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        except OSError:
+            dwmapi = None
+        seen: set[tuple[str, str]] = set()
+        out: list[tuple[str, str]] = []
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):
+                return True
+            if dwmapi is not None:
+                cloaked = wintypes.DWORD(0)
+                if dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                    return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value.strip()
+            if not title:
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return True
+            handle = kernel32.OpenProcess(0x1000, False, pid.value)
+            exe_name = ""
+            if handle:
+                try:
+                    size = wintypes.DWORD(512)
+                    buf = ctypes.create_unicode_buffer(size.value)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        exe_name = Path(buf.value).name
+                finally:
+                    kernel32.CloseHandle(handle)
+            key = (exe_name or title, title)
+            if key not in seen:
+                seen.add(key)
+                out.append(key)
+            return True
+
+        user32.EnumWindows(enum_proc(cb), 0)
+        return out
     if sys.platform != "darwin":
         return []
     try:

@@ -41,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -165,12 +166,47 @@ def codex_error(prefix: str, err: Any, model: str | None) -> str:
 # Groups whose members can already act as root (macOS): a folder they may write
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
-_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_SYSTEM_PATH = (
+    [
+        os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),
+        os.environ.get("SystemRoot", r"C:\Windows"),
+    ]
+    if sys.platform == "win32"
+    else ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+)
+_WIN_WRITE_MASK = (
+    0x0002  # FILE_WRITE_DATA
+    | 0x0004  # FILE_APPEND_DATA
+    | 0x0010  # FILE_WRITE_EA
+    | 0x0100  # FILE_WRITE_ATTRIBUTES
+    | 0x10000  # DELETE
+    | 0x40000  # WRITE_DAC
+    | 0x80000  # WRITE_OWNER
+    | 0x40000000  # GENERIC_WRITE
+    | 0x10000000  # GENERIC_ALL
+)
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        dirs = [
+            str(home / ".local" / "bin"),
+            str(home / ".npm-global" / "bin"),
+            str(home / ".bun" / "bin"),
+            str(home / ".volta" / "bin"),
+            str(home / ".cargo" / "bin"),
+            str(home / "AppData" / "Roaming" / "npm"),
+            str(home / "AppData" / "Local" / "Programs"),
+        ]
+        if appdata := os.environ.get("APPDATA"):
+            dirs.append(str(Path(appdata) / "npm"))
+        if local := os.environ.get("LOCALAPPDATA"):
+            dirs.append(str(Path(local) / "Programs"))
+        if pf := os.environ.get("ProgramFiles"):
+            dirs.append(str(Path(pf) / "nodejs"))
+        return list(dict.fromkeys(dirs))
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -184,20 +220,112 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def _win32_security():
+    if sys.platform != "win32":
+        return None
+    try:
+        import win32api
+        import win32security
+
+        return win32api, win32security
+    except ImportError:
+        return None
+
+
+def _win_user_and_trusted_sids(win32api, win32security) -> tuple[bytes, set[bytes]]:
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+    try:
+        user_sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        user_bytes = bytes(user_sid)
+    finally:
+        win32api.CloseHandle(token)
+    trusted: set[bytes] = {user_bytes}
+    for sid_str in (
+        "S-1-5-18",  # SYSTEM
+        "S-1-5-32-544",  # BUILTIN\Administrators
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+    ):
+        try:
+            trusted.add(bytes(win32security.ConvertStringSidToSid(sid_str)))
+        except Exception:
+            pass
+    return user_bytes, trusted
+
+
+def _win_untrusted_sids(win32security) -> set[bytes]:
+    out: set[bytes] = set()
+    for sid_str in (
+        "S-1-1-0",  # Everyone
+        "S-1-5-7",  # ANONYMOUS LOGON
+        "S-1-5-11",  # Authenticated Users
+        "S-1-5-32-545",  # BUILTIN\Users
+        "S-1-5-32-546",  # BUILTIN\Guests
+        "S-1-15-2-1",  # ALL APPLICATION PACKAGES
+        "S-1-15-2-2",  # ALL RESTRICTED APPLICATION PACKAGES
+    ):
+        try:
+            out.add(bytes(win32security.ConvertStringSidToSid(sid_str)))
+        except Exception:
+            pass
+    return out
+
+
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
-        return (
-            "Freefall could not find a trusted Codex CLI because file ownership checks "
-            "are unavailable on this platform. Choose another provider."
-        )
-    return None
+    """Native ownership check: POSIX getuid/modes, or Windows ACLs via pywin32."""
+    if hasattr(os, "getuid"):
+        return None
+    if _win32_security() is not None:
+        return None
+    return (
+        "Freefall could not find a trusted Codex CLI because file ownership checks "
+        "are unavailable on this platform. Choose another provider."
+    )
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root/admins or this user, not writable by untrusted users."""
     if ownership_issue():
         return False
+    if not hasattr(os, "getuid"):
+        sec = _win32_security()
+        if sec is None:
+            return False
+        win32api, win32security = sec
+        try:
+            user_sid, trusted = _win_user_and_trusted_sids(win32api, win32security)
+            untrusted = _win_untrusted_sids(win32security)
+            sd = win32security.GetFileSecurity(
+                str(path),
+                win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION,
+            )
+            owner = sd.GetSecurityDescriptorOwner()
+            if owner is None or bytes(owner) not in trusted:
+                return False
+            dacl = sd.GetSecurityDescriptorDacl()
+            if dacl is None:
+                return False
+            denied_sids: set[bytes] = set()
+            for i in range(dacl.GetAceCount()):
+                (ace_type, ace_flags), mask, sid = dacl.GetAce(i)
+                if ace_flags & win32security.INHERIT_ONLY_ACE:
+                    continue
+                sid_b = bytes(sid)
+                if ace_type == win32security.ACCESS_DENIED_ACE_TYPE and (mask & _WIN_WRITE_MASK):
+                    denied_sids.add(sid_b)
+                elif ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE and (mask & _WIN_WRITE_MASK):
+                    if sid_b in trusted or sid_b in denied_sids:
+                        continue
+                    if sid_b in untrusted:
+                        return False
+                    try:
+                        _, _, sid_type = win32security.LookupAccountSid(None, sid)
+                        if sid_type == 1 and sid_b != user_sid:  # another local/domain user (SidTypeUser)
+                            return False
+                    except Exception:
+                        pass
+            return True
+        except Exception:
+            return False
     try:
         st = path.stat()
     except OSError:
@@ -218,7 +346,9 @@ def trusted_executable(path: str | Path) -> str | None:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if not real.is_file() or not os.access(real, os.X_OK):
+    if not real.is_file():
+        return None
+    if hasattr(os, "getuid") and not os.access(real, os.X_OK):
         return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
@@ -228,15 +358,21 @@ def trusted_executable(path: str | Path) -> str | None:
 def _path_dirs(env: dict[str, str]) -> list[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
-        cwd = os.path.realpath(os.getcwd())
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
     except OSError:
         cwd = None
     out = []
     for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+        if not entry or not os.path.isabs(entry) or os.path.normcase(os.path.realpath(entry)) == cwd:
             continue
         out.append(entry)
     return out
+
+
+def _binary_candidates(name: str) -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return (f"{name}.exe", f"{name}.cmd", f"{name}.bat", name)
+    return (name,)
 
 
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -257,12 +393,14 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
+        norm = os.path.normcase(folder) if sys.platform == "win32" else folder
+        if norm in seen or not _safe_owner(Path(folder)):
             continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        seen.add(norm)
+        for cand in _binary_candidates("codex"):
+            found = trusted_executable(os.path.join(folder, cand))
+            if found:
+                return found
     return None
 
 
@@ -288,6 +426,25 @@ _ENV_KEEP = {
     "no_proxy",
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
+    # Standard Windows runtime environment (no secrets).
+    "SYSTEMROOT",
+    "SystemRoot",
+    "WINDIR",
+    "windir",
+    "COMSPEC",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
 }
 
 

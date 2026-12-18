@@ -29,3 +29,12 @@ def test_windows_uia_element_chain_is_fail_soft():
     chain = ax.element_chain(0, 0)
     assert isinstance(chain, list)
     assert ax.press(ax.AXElement()) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
+def test_windows_running_apps_returns_pairs():
+    from freefall.cli import _running_apps
+
+    apps = _running_apps()
+    assert isinstance(apps, list)
+    assert all(isinstance(pair, tuple) and len(pair) == 2 for pair in apps)

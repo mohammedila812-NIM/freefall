@@ -94,6 +94,23 @@ class RunResult:
 
 # ------------------------------------------------------------------ audio
 def make_wav(text: str, out: Path) -> Path:
+    if sys.platform == "win32":
+        raw = out.with_suffix(".raw.wav")
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.SetOutputToWaveFile('{str(raw).replace(chr(39), chr(39)*2)}'); "
+            f"$s.Speak('{text.replace(chr(39), chr(39)*2)}'); "
+            "$s.Dispose()"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], check=True)
+        from .audio.sources import read_wav as _read_wav
+        from .audio.sources import write_wav as _write_wav
+
+        pcm, rate = _read_wav(raw)
+        _write_wav(out, resample(pcm, rate, WIRE_RATE), WIRE_RATE)
+        raw.unlink(missing_ok=True)
+        return out
     aiff = out.with_suffix(".aiff")
     subprocess.run(["say", "-o", str(aiff), text], check=True)
     subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{WIRE_RATE}", "-c", "1", str(aiff), str(out)], check=True)
@@ -234,9 +251,14 @@ class Bench:
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def fixture_up(self) -> None:
-        subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
-        await asyncio.sleep(0.5)
-        subprocess.run(["open", "-g", "-n", str(self.fixture)], check=True)
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/IM", self.fixture.name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            await asyncio.sleep(0.5)
+            subprocess.Popen([str(self.fixture)])
+        else:
+            subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
+            await asyncio.sleep(0.5)
+            subprocess.run(["open", "-g", "-n", str(self.fixture)], check=True)
         for _ in range(40):
             await asyncio.sleep(0.25)
             if (await self.read_label("opened-label")) == "Nothing opened":
@@ -693,7 +715,10 @@ async def bench_live(args, cfg: Config) -> int:
                     break
                 await asyncio.sleep(args.pause)
     finally:
-        subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/IM", bench.fixture.name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(["pkill", "-x", "FixtureApp"], check=False)
         bench.server.close()
     print()
     print(table(results))

@@ -116,12 +116,14 @@ def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = N
         return chatgpt.find_codex(None, env=env, home=home)
     seen: set[str] = set()
     for folder in [*chatgpt._candidate_dirs(home or Path.home()), *chatgpt._path_dirs(env)]:
-        if folder in seen or not chatgpt._safe_owner(Path(folder)):
+        norm = os.path.normcase(folder) if os.name == "nt" else folder
+        if norm in seen or not chatgpt._safe_owner(Path(folder)):
             continue
-        seen.add(folder)
-        found = chatgpt.trusted_executable(os.path.join(folder, cli.binary))
-        if found:
-            return found
+        seen.add(norm)
+        for cand in chatgpt._binary_candidates(cli.binary):
+            found = chatgpt.trusted_executable(os.path.join(folder, cand))
+            if found:
+                return found
     return None
 
 
