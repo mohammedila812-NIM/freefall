@@ -22,6 +22,28 @@ _KNOWN_FOLDERS = {
     "videos": "Videos",
 }
 
+_SHELL_TARGETS = {
+    "recycle bin": "shell:RecycleBinFolder",
+    "trash": "shell:RecycleBinFolder",
+    "this pc": "shell:MyComputerFolder",
+    "my computer": "shell:MyComputerFolder",
+    "computer": "shell:MyComputerFolder",
+    "control panel": "shell:ControlPanelFolder",
+    "settings": "ms-settings:",
+    "windows settings": "ms-settings:",
+    "file explorer": "explorer.exe",
+    "explorer": "explorer.exe",
+    "task manager": "taskmgr.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "notepad": "notepad.exe",
+    "paint": "mspaint.exe",
+    "mspaint": "mspaint.exe",
+    "command prompt": "cmd.exe",
+    "cmd": "cmd.exe",
+    "powershell": "powershell.exe",
+}
+
 
 def crop_frame_image(frame: Any, args: dict[str, Any]) -> Image.Image | None:
     """Crop rectangle `args` (x, y, w, h) from `frame.jpeg`, clipped to frame bounds."""
@@ -83,6 +105,13 @@ def _find_app_or_shortcut(name: str, start_menu_dirs: list[Path] | None = None) 
         for lnk in root.rglob("*.lnk"):
             if lnk.stem.lower() == needle:
                 return str(lnk)
+    if start_menu_dirs is None:
+        home = Path.home()
+        for desktop in (home / "Desktop", home / "OneDrive" / "Desktop", Path(os.environ.get("PUBLIC", "")) / "Desktop"):
+            if desktop.is_dir():
+                for lnk in desktop.glob("*.lnk"):
+                    if lnk.stem.lower() == needle:
+                        return str(lnk)
     return None
 
 
@@ -108,6 +137,12 @@ def resolve_open_target(
         folder = home / folder_name
         if folder.is_dir():
             return str(folder), None
+
+    if shell_target := _SHELL_TARGETS.get(lower):
+        if shell_target.endswith(".exe"):
+            resolved = shutil.which(shell_target) or shell_target
+            return resolved, None
+        return shell_target, None
 
     explicit = Path(raw).expanduser()
     if explicit.exists():

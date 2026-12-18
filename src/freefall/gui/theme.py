@@ -25,6 +25,10 @@ QWidget {{
 QDialog, QMainWindow {{
     background: {SURFACE};
 }}
+QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {{
+    background: {SURFACE};
+    border: none;
+}}
 QLineEdit, QComboBox, QSpinBox, QTextEdit, QPlainTextEdit {{
     background: {SURFACE};
     border: 1px solid {BORDER};

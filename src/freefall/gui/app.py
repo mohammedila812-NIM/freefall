@@ -316,8 +316,13 @@ class FreefallController(QObject):
         self.buddy.set_state("idle", "")
 
     def _on_label_detail(self, label: str, detail: str) -> None:
-        self.buddy.set_label(label, detail or None)
         low = label.lower()
+        if low == "listening" and not self._talking:
+            # Brain sends "Listening" as its idle state; show Ready unless mic is open.
+            self.buddy.set_label("Idle")
+            self._set_status("ready", "Ready")
+            return
+        self.buddy.set_label(label, detail or None)
         if low in ("working", "thinking"):
             self._set_status("working", label)
         elif low == "listening":
@@ -427,6 +432,7 @@ class FreefallController(QObject):
 
     def stop_current(self) -> None:
         self._pending_texts.clear()
+        self._talking = False
         if self.speech is not None:
             self.speech.stop()
         self.buddy.clear_ink()

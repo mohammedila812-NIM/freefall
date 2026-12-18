@@ -38,6 +38,11 @@ def test_resolve_open_target_handles_links_folders_and_shortcuts(tmp_path):
     )
     launch, err = open_win.resolve_open_target("file:///C:/Windows", home=tmp_path, start_menu_dirs=[])
     assert launch is None and err is not None and "refused" in err
+    assert open_win.resolve_open_target("recycle bin", home=tmp_path, start_menu_dirs=[]) == (
+        "shell:RecycleBinFolder",
+        None,
+    )
+    assert open_win.resolve_open_target("settings", home=tmp_path, start_menu_dirs=[]) == ("ms-settings:", None)
 
     menu = tmp_path / "Programs"
     menu.mkdir()

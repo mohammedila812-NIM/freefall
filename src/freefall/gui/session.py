@@ -192,6 +192,11 @@ class _SessionWorker(QObject):
         self._live_exec: Executor | None = None
         self._killswitch = KillSwitch()
         self._monitor: UserInputMonitor | None = None
+        self._agent_busy = False
+        self._confirm_pending = False
+        self._takeover_sent = False
+        self._submit_grace_until = 0.0
+        self._busy_anchor: tuple[float, float] | None = None
         self._mic_stream = None
         self._mic_lock = threading.Lock()
         self._ready = threading.Event()
@@ -229,10 +234,14 @@ class _SessionWorker(QObject):
         loop = self._loop
         if not loop or loop.is_closed():
             return
+        self._submit_grace_until = time.monotonic() + 0.8
+        self._takeover_sent = False
+        self._confirm_pending = False
         pt = None
         try:
             x, y = cursor_position()
             pt = {"x": x, "y": y}
+            self._busy_anchor = (float(x), float(y))
         except Exception:
             pass
         payload = {"text": text, "replay": replay}
@@ -245,16 +254,22 @@ class _SessionWorker(QObject):
         except RuntimeError:
             pass
 
-    def send_user_stop(self) -> None:
+    def send_user_stop(self, *, scope: str | None = None) -> None:
         loop = self._loop
         if not loop or loop.is_closed():
             return
 
         def _do() -> None:
+            self._agent_busy = False
+            self._confirm_pending = False
+            self._takeover_sent = True
             self._killswitch.trigger("stopped by user")
             if self._live_exec:
                 self._live_exec.release_all()
-            asyncio.create_task(self._send_json("computer.input.nack", {"reason": "user_stop"}))
+            payload = {"reason": "user_stop"}
+            if scope:
+                payload["scope"] = scope
+            asyncio.create_task(self._send_json("computer.input.nack", payload))
 
         try:
             loop.call_soon_threadsafe(_do)
@@ -265,6 +280,15 @@ class _SessionWorker(QObject):
         loop = self._loop
         if not loop or loop.is_closed():
             return
+        self._confirm_pending = False
+        if approved:
+            self._submit_grace_until = time.monotonic() + 0.6
+            self._takeover_sent = False
+            try:
+                x, y = cursor_position()
+                self._busy_anchor = (float(x), float(y))
+            except Exception:
+                pass
         try:
             loop.call_soon_threadsafe(
                 lambda: asyncio.create_task(
@@ -360,17 +384,37 @@ class _SessionWorker(QObject):
         self._dry_exec = Executor(make_input_backend(False), clock, self._killswitch, live=False)
         self._live_exec = Executor(make_input_backend(True), clock, self._killswitch, live=True)
 
-        if not self.params.blank_frames and self.params.mode in ("drive", "dry-run"):
+        if not self.params.blank_frames:
             loop = asyncio.get_running_loop()
+            move_threshold = 80.0 if self.params.pointer_tolerance == "assistive" else 24.0
 
-            def on_input(kind: str, _keycode: int | None, _at: float) -> None:
-                if self.params.mode in ("drive", "dry-run"):
-                    loop.call_soon_threadsafe(
-                        lambda: asyncio.create_task(self._send_json("computer.input.nack", {"reason": f"user_{kind}"}))
+            def on_input(kind: str, _keycode: int | None, at: float) -> None:
+                if self.params.mode not in ("drive", "dry-run"):
+                    return
+                if not self._agent_busy or self._confirm_pending or self._takeover_sent:
+                    return
+                if at < self._submit_grace_until:
+                    return
+                if kind == "mouse_move":
+                    try:
+                        cx, cy = cursor_position()
+                        if self._busy_anchor is None:
+                            self._busy_anchor = (float(cx), float(cy))
+                            return
+                        if math.hypot(cx - self._busy_anchor[0], cy - self._busy_anchor[1]) < move_threshold:
+                            return
+                    except Exception:
+                        return
+                self._takeover_sent = True
+                self._agent_busy = False
+                loop.call_soon_threadsafe(
+                    lambda k=kind: asyncio.create_task(
+                        self._send_json("computer.input.nack", {"scope": "user_input", "reason": f"user_{k}"})
                     )
+                )
 
             def on_kill() -> None:
-                loop.call_soon_threadsafe(self.send_user_stop)
+                loop.call_soon_threadsafe(lambda: self.send_user_stop(scope="escape"))
 
             self._monitor = UserInputMonitor(self._killswitch, on_user_input=on_input, on_kill=on_kill).start()
 
@@ -485,13 +529,36 @@ class _SessionWorker(QObject):
             if kind == "computer.label.updated":
                 lbl = str(data.get("label", "Idle"))
                 detail = str(data.get("detail") or "")
+                low_lbl = lbl.lower()
+                if low_lbl in ("working", "thinking"):
+                    if not self._agent_busy:
+                        try:
+                            cx, cy = cursor_position()
+                            self._busy_anchor = (float(cx), float(cy))
+                        except Exception:
+                            self._busy_anchor = None
+                    self._agent_busy = True
+                    self._confirm_pending = False
+                elif low_lbl == "waiting for you":
+                    self._agent_busy = False
+                    self._confirm_pending = True
+                else:
+                    self._agent_busy = False
+                    self._confirm_pending = False
+                    self._takeover_sent = False
                 self.label_updated.emit(lbl)
                 self.label_detail.emit(lbl, detail)
             elif kind == "task.updated":
+                if str(data.get("state") or "") in ("done", "stopped", "failed"):
+                    self._agent_busy = False
+                    self._confirm_pending = False
+                    self._takeover_sent = False
                 self.task_updated.emit(data)
             elif kind == "say":
                 self.say_received.emit(str(data.get("text", "")))
             elif kind == "confirm.request":
+                self._confirm_pending = True
+                self._agent_busy = False
                 self.confirm_requested.emit(data)
             elif kind == "clock.report":
                 self.clock_reported.emit(data)
