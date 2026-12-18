@@ -6,6 +6,7 @@ so the agent keeps working from pixels when AX is unavailable.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 
 
@@ -64,6 +65,10 @@ def _describe(AS, elem) -> AXElement:
 
 def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
     """The element at a global point plus up to `depth` ancestors."""
+    if sys.platform == "win32":
+        from .ax_win import element_chain as _win_chain
+
+        return _win_chain(gx, gy, depth)
     try:
         import ApplicationServices as AS
     except Exception:
@@ -90,6 +95,10 @@ def element_chain(gx: float, gy: float, depth: int = 4) -> list[AXElement]:
 
 def press(element: AXElement) -> bool:
     """AXPress the element (live mode only). True on success."""
+    if sys.platform == "win32":
+        from .ax_win import press as _win_press
+
+        return _win_press(element)
     try:
         import ApplicationServices as AS
 
@@ -99,6 +108,10 @@ def press(element: AXElement) -> bool:
 
 
 def is_trusted() -> bool:
+    if sys.platform == "win32":
+        from .ax_win import is_trusted as _win_trusted
+
+        return _win_trusted()
     try:
         import ApplicationServices as AS
 

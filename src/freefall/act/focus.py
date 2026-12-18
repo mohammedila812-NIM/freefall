@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Callable, Protocol
 
 LSAPPINFO = "/usr/bin/lsappinfo"
@@ -141,5 +142,150 @@ def bring_to_front(
     return None
 
 
+class WinFrontApp:
+    """Foreground app tracking and refocus on Windows via Win32 (ctypes)."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            self._dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        except OSError:
+            self._dwmapi = None
+
+    def _window_pid(self, hwnd: int) -> int | None:
+        pid = self._wintypes.DWORD(0)
+        self._user32.GetWindowThreadProcessId(hwnd, self._ctypes.byref(pid))
+        return int(pid.value) or None
+
+    def _is_cloaked(self, hwnd: int) -> bool:
+        if self._dwmapi is None:
+            return False
+        cloaked = self._wintypes.DWORD(0)
+        hr = self._dwmapi.DwmGetWindowAttribute(
+            self._wintypes.HWND(hwnd), 14, self._ctypes.byref(cloaked), self._ctypes.sizeof(cloaked)
+        )
+        return hr == 0 and cloaked.value != 0
+
+    def _find_window(self, pid: int) -> int | None:
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        found: list[int] = []
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd: int, _lparam: int) -> bool:
+            if self._window_pid(hwnd) != pid:
+                return True
+            if not self._user32.IsWindowVisible(hwnd) or self._is_cloaked(hwnd):
+                return True
+            if self._user32.GetWindow(hwnd, 4):  # GW_OWNER: skip owned tool/popup windows
+                return True
+            found.append(hwnd)
+            return False
+
+        self._user32.EnumWindows(enum_proc(cb), 0)
+        if found:
+            return found[0]
+
+        def cb_any(hwnd: int, _lparam: int) -> bool:
+            if self._window_pid(hwnd) == pid and self._user32.IsWindowVisible(hwnd) and not self._is_cloaked(hwnd):
+                found.append(hwnd)
+                return False
+            return True
+
+        self._user32.EnumWindows(enum_proc(cb_any), 0)
+        return found[0] if found else None
+
+    def front_pid(self) -> int | None:
+        try:
+            hwnd = self._user32.GetForegroundWindow()
+            return self._window_pid(hwnd) if hwnd else None
+        except Exception:
+            return None
+
+    def activate(self, pid: int) -> bool:
+        try:
+            hwnd = self._find_window(pid)
+            if not hwnd:
+                return False
+            if self._user32.IsIconic(hwnd):
+                self._user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            if self._user32.SetForegroundWindow(hwnd):
+                return True
+            fg = self._user32.GetForegroundWindow()
+            fg_tid = self._user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            cur_tid = self._kernel32.GetCurrentThreadId()
+            attached = bool(fg_tid and fg_tid != cur_tid and self._user32.AttachThreadInput(fg_tid, cur_tid, True))
+            try:
+                self._user32.BringWindowToTop(hwnd)
+                ok = bool(self._user32.SetForegroundWindow(hwnd))
+            finally:
+                if attached:
+                    self._user32.AttachThreadInput(fg_tid, cur_tid, False)
+            return ok or self.front_pid() == pid
+        except Exception:
+            return False
+
+    def open_app(self, pid: int) -> bool:
+        try:
+            hwnd = self._find_window(pid)
+            if not hwnd:
+                return False
+            self._user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            return bool(self._user32.SetForegroundWindow(hwnd)) or self.front_pid() == pid
+        except Exception:
+            return False
+
+    def _exe_path(self, pid: int) -> str | None:
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        handle = self._kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not self._kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value
+        finally:
+            self._kernel32.CloseHandle(handle)
+
+    def bundle_id(self, pid: int) -> str | None:
+        try:
+            exe = self._exe_path(pid)
+            return Path(exe).name if exe else None
+        except Exception:
+            return None
+
+    def app_name(self, pid: int) -> str | None:
+        try:
+            hwnd = self._find_window(pid)
+            if hwnd:
+                n = self._user32.GetWindowTextLengthW(hwnd)
+                if n > 0:
+                    buf = self._ctypes.create_unicode_buffer(n + 1)
+                    self._user32.GetWindowTextW(hwnd, buf, n + 1)
+                    title = "".join(ch for ch in buf.value if ch.isprintable())[:60].strip()
+                    if title:
+                        return title
+            exe = self._exe_path(pid)
+            if exe:
+                stem = "".join(ch for ch in Path(exe).stem if ch.isprintable())[:60].strip()
+                return stem or None
+        except Exception:
+            pass
+        return None
+
+
 def make_front_app() -> FrontApp | None:
-    return MacFrontApp() if sys.platform == "darwin" else None
+    if sys.platform == "darwin":
+        return MacFrontApp()
+    if sys.platform == "win32":
+        return WinFrontApp()
+    return None
