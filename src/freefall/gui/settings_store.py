@@ -186,9 +186,11 @@ class GuiSettings:
     live_provider: str = "gemini-live:gemini-live-1"
     show_buddy: bool = True
     follow_cursor: bool = True
+    buddy_speed: str = "normal"  # "slow" | "normal" | "fast"
     drawing_on: bool = True
     drawings_visible: bool = True
     voice_on: bool = False
+    voice_engine: str = "system"  # "system" | "openai"
     voice_name: str = ""
     voice_rate: float = 0.5
     pointer_tolerance: str = "standard"
@@ -234,6 +236,11 @@ class GuiSettings:
             inst.capture_mode = "screen"
         if inst.provider not in PROVIDER_BY_NAME:
             inst.provider = "OpenRouter"
+        if inst.voice_engine not in ("system", "openai"):
+            inst.voice_engine = "system"
+        if inst.buddy_speed not in ("slow", "normal", "fast"):
+            inst.buddy_speed = "normal"
+        inst.voice_rate = max(0.0, min(1.0, inst.voice_rate))
         return inst
 
     def save(self, path: Path | None = None) -> None:
@@ -269,7 +276,7 @@ def compute_recipients(
     specs = [settings.spec]
     if include_live:
         specs.append(settings.live_provider)
-    if openai_key_saved and not settings.voice_kept_local:
+    if openai_key_saved and (not settings.voice_kept_local or (settings.voice_on and settings.voice_engine == "openai")):
         specs.append("openai")
     if brain_specs:
         specs.extend(s for s in brain_specs if s)
