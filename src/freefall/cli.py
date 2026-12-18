@@ -398,6 +398,7 @@ APP_PROVIDERS = {
     "deepseek": "deepseek",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
+    "chatgpt plan": "chatgpt",
     "local": "ollama",
     "demo": "fake",
 }
@@ -420,11 +421,33 @@ def _run_quiet(argv: list[str]):
 
 
 def app_selection(run=_run_quiet) -> tuple[str | None, bool | None]:
-    """(provider picked in Freefall.app, is its key saved in the Keychain).
+    """(provider picked in Freefall desktop app, is its key saved in Keychain / Credential Manager).
 
-    Reads the app's settings and asks the Keychain whether an item exists
+    On macOS reads the app's defaults and asks the Keychain whether an item exists
     (`security find-generic-password` without -g/-w: attributes only, the key
-    is never read or printed, and there is no prompt)."""
+    is never read or printed, and there is no prompt). On Windows reads
+    `gui-settings.json` and checks Windows Credential Manager via `keyring`."""
+    if sys.platform == "win32" and run is _run_quiet:
+        from platformdirs import user_data_dir
+
+        settings_file = Path(user_data_dir("Freefall", appauthor=False, roaming=True)) / "gui-settings.json"
+        try:
+            data = json.loads(settings_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        name = data.get("provider") if isinstance(data, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return None, None
+        name = name.strip()
+        account = KEY_ENV_FOR.get(APP_PROVIDERS.get(name.lower(), ""))
+        if account is None:
+            return name, None
+        try:
+            import keyring
+
+            return name, keyring.get_password(app_keychain_service(), account) is not None
+        except Exception:
+            return name, None
     r = run(["/usr/bin/defaults", "read", APP_ID, "provider"])
     if r is None or r.returncode != 0 or not r.stdout.strip():
         return None, None
@@ -768,7 +791,14 @@ def cmd_doctor(args) -> int:
     perms = _perm_checks()
     for name, status, why in perms:
         print_report(why, first=f"  {name:<17} {status:<14} ", rest=" " * 32)
-    app_lines, app_fixes, has_app = ([], [], False) if sys.platform != "darwin" else app_status.check()
+    if sys.platform == "darwin":
+        app_lines, app_fixes, has_app = app_status.check()
+    elif sys.platform == "win32" and (
+        app_status.read_status(app_status.status_path()) is not None or app_status.installed_app() is not None
+    ):
+        app_lines, app_fixes, has_app = app_status.check()
+    else:
+        app_lines, app_fixes, has_app = [], [], False
     if app_lines:
         print()
         for line in app_lines:
@@ -820,7 +850,7 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    selection = app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
     brain_up = _port_open("127.0.0.1", 8765)
@@ -1577,6 +1607,11 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
+    gui = sub.add_parser("gui", help="launch the Windows desktop tray shell (PySide6)")
+    gui.add_argument("--brain", help="Brain WebSocket URL (default ws://127.0.0.1:8765/v1/session)")
+    gui.add_argument("--no-tray", action="store_true", help="run without a system tray icon")
+    gui.add_argument("--show", action="store_true", help="show the popover window immediately")
+    gui.set_defaults(func=cmd_gui)
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
@@ -1977,6 +2012,25 @@ def cmd_mcp(args):
     from .mcp import run
 
     run(args.http)
+
+
+def cmd_gui(args):
+    argv: list[str] = []
+    if args.brain:
+        argv.extend(["--brain", args.brain])
+    if args.no_tray:
+        argv.append("--no-tray")
+    if args.show:
+        argv.append("--show")
+    try:
+        from .gui import run_gui
+    except ImportError as exc:
+        print(
+            f"error: Windows GUI dependencies missing ({exc}). Install with: pip install -e '.[gui]'",
+            file=sys.stderr,
+        )
+        return 2
+    return run_gui(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
