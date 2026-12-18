@@ -19,12 +19,12 @@ from test_brain import make
 real_lock_path = acting.lock_path  # before the per-test fixture swaps it
 
 HOLDER = """
-import sys
+import os, sys
 from pathlib import Path
 from freefall.safety import acting
 acting.lock_path = lambda: Path(sys.argv[1])
 with acting.acting():
-    print("held", flush=True)
+    print(f"held {os.getpid()}", flush=True)
     sys.stdin.read()
 """
 
@@ -39,6 +39,8 @@ def test_a_second_holder_is_refused_and_the_lock_is_let_go():
 
 
 def test_another_process_holds_it_until_it_dies():
+    import signal
+
     holder = subprocess.Popen(
         [sys.executable, "-c", HOLDER, str(acting.lock_path())],
         stdin=subprocess.PIPE,
@@ -46,12 +48,22 @@ def test_another_process_holds_it_until_it_dies():
         text=True,
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
     )
+    holder_pid = holder.pid
     try:
-        assert holder.stdout.readline().strip() == "held"
+        line = holder.stdout.readline().strip()
+        assert line.startswith("held ")
+        holder_pid = int(line.split()[1])
         with pytest.raises(AgentActing):
             with acting.acting():
                 pass
     finally:
+        # On Windows, venv/uv python.exe can be a trampoline spawning the real
+        # interpreter child; kill the actual lock-holding process abruptly too.
+        if sys.platform == "win32" and holder_pid != holder.pid:
+            try:
+                os.kill(holder_pid, signal.SIGTERM)
+            except OSError:
+                pass
         holder.kill()  # no clean exit: the OS lets go of the lock
         holder.wait(10)
     with acting.acting():
