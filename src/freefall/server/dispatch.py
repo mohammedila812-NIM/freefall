@@ -9,6 +9,7 @@ from io import BytesIO
 
 from PIL import Image
 from .. import draw
+from ..act.open_win import crop_frame_image
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
@@ -62,16 +63,11 @@ def type_too_long(cmd: Command, mode: str, platform: str | None) -> str | None:
 def crop_png(frame, a):
     """`copy X Y W H`: that region of `frame` as a base64 PNG with its size,
     clipped to the frame, or None when nothing of it is inside."""
-    try:
-        img = Image.open(BytesIO(frame.jpeg))
-        box = (max(0, a["x"]), max(0, a["y"]), min(img.width, a["x"] + a["w"]), min(img.height, a["y"] + a["h"]))
-        if box[2] - box[0] < 2 or box[3] - box[1] < 2:
-            return None
-        crop = img.crop(box).convert("RGB")
-        buf = BytesIO()
-        crop.save(buf, "PNG")
-    except Exception:
+    crop = crop_frame_image(frame, a)
+    if crop is None:
         return None
+    buf = BytesIO()
+    crop.save(buf, "PNG")
     return dict(png=base64.b64encode(buf.getvalue()).decode("ascii"), width=crop.width, height=crop.height)
 
 
