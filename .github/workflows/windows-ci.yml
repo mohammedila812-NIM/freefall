@@ -27,11 +27,14 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install dependencies
-        run: python -m pip install --disable-pip-version-check -e ".[dev]"
+        run: python -m pip install --disable-pip-version-check -e ".[dev,gui]"
       - name: Run full pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: python -m pytest -p no:cacheprovider
       - name: Smoke test import and CLI help
         run: |
-          python -c "import freefall, freefall.cli; print(freefall.__version__)"
+          python -c "import freefall, freefall.cli, freefall.gui.app; print(freefall.__version__)"
           python -m freefall.cli --help
+          python -m freefall.cli gui --help
           freefall --help
