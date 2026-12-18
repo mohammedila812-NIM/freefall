@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import secrets
 import struct
 import sys
 import threading
 import time
 import uuid
+from array import array
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +20,7 @@ from typing import Any
 from PIL import Image
 from PySide6.QtCore import QObject, QThread, Signal
 
+from .. import draw as draw_mod
 from ..act.backend import make_input_backend
 from ..act.executor import Executor
 from ..act.interrupt import UserInputMonitor
@@ -26,7 +29,7 @@ from ..capture.backends import MSSBackend
 from ..capture.displays import cursor_position, list_displays
 from ..capture.gate import ChangeGate, encode_jpeg
 from ..clock import SessionClock
-from ..commands import parse_line
+from ..commands import ELEMENT_VERBS, parse_line
 from ..config import ws_proxy
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
@@ -55,6 +58,8 @@ class SessionParams:
     max_edge: int = 1280
     jpeg_quality: int = 70
     pointer_tolerance: str = "standard"
+    drawing_on: bool = True
+    drawings_visible: bool = True
 
     @classmethod
     def from_settings(
@@ -78,6 +83,8 @@ class SessionParams:
             owner_token=owner_token,
             blank_frames=blank_frames,
             pointer_tolerance=settings.pointer_tolerance,
+            drawing_on=settings.drawing_on,
+            drawings_visible=settings.drawings_visible,
         )
 
 
@@ -154,12 +161,19 @@ class _SessionWorker(QObject):
     connected = Signal(dict)
     disconnected = Signal(str)
     label_updated = Signal(str)
+    label_detail = Signal(str, str)
     task_updated = Signal(dict)
     say_received = Signal(str)
     confirm_requested = Signal(dict)
     clock_reported = Signal(dict)
     error_received = Signal(str, str)
     capture_status = Signal(bool)
+    safety_started = Signal(dict, object)
+    safety_finished = Signal(dict)
+    ink_received = Signal(dict, object)
+    draw_command = Signal(object, object)
+    action_preview_point = Signal(float, float, str)
+    mic_level_updated = Signal(float)
 
     def __init__(self, params: SessionParams) -> None:
         super().__init__()
@@ -173,6 +187,7 @@ class _SessionWorker(QObject):
         self._seq = 0
         self._audio_seq = 0
         self._latest_frame: Frame | None = None
+        self._frame_mappings: dict[int, Mapping] = {}
         self._dry_exec: Executor | None = None
         self._live_exec: Executor | None = None
         self._killswitch = KillSwitch()
@@ -275,6 +290,13 @@ class _SessionWorker(QObject):
 
             def cb(indata, frames, _t, _status) -> None:
                 pcm = bytes(indata)
+                if len(pcm) >= 2:
+                    samples = array("h")
+                    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+                    if samples:
+                        rms = math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768.0
+                        level = min(1.0, rms * 5.0)
+                        loop.call_soon_threadsafe(lambda lv=level: self.mic_level_updated.emit(lv))
                 loop.call_soon_threadsafe(lambda data=pcm: asyncio.create_task(self._send_media(KIND_PCM16, data)))
 
             try:
@@ -378,6 +400,11 @@ class _SessionWorker(QObject):
 
                 mode = self.params.mode
                 modes = ["dry-run"] if mode == "dry-run" else ["dry-run", mode]
+                caps = ["ax.query"]
+                if self.params.drawing_on:
+                    caps.append("draw")
+                    if self.params.drawings_visible and self.params.capture_mode == "screen":
+                        caps.append("draw.visible")
                 create_payload: dict[str, Any] = {
                     "client": "freefall-windows-gui/0.3.0",
                     "platform": "windows",
@@ -389,7 +416,7 @@ class _SessionWorker(QObject):
                     "target_app": (self.params.private_app or None) if self.params.capture_mode == "app" else None,
                     "drive_consent": bool(self.params.drive_consent),
                     "confirmations": bool(self.params.confirm_risky),
-                    "capabilities": ["ax.query"],
+                    "capabilities": caps,
                 }
                 if self.params.owner_token:
                     nonce = secrets.token_hex(32)
@@ -456,7 +483,10 @@ class _SessionWorker(QObject):
             if not self._verified:
                 continue
             if kind == "computer.label.updated":
-                self.label_updated.emit(str(data.get("label", "Idle")))
+                lbl = str(data.get("label", "Idle"))
+                detail = str(data.get("detail") or "")
+                self.label_updated.emit(lbl)
+                self.label_detail.emit(lbl, detail)
             elif kind == "task.updated":
                 self.task_updated.emit(data)
             elif kind == "say":
@@ -465,10 +495,30 @@ class _SessionWorker(QObject):
                 self.confirm_requested.emit(data)
             elif kind == "clock.report":
                 self.clock_reported.emit(data)
+            elif kind == "computer.safety.started":
+                fseq = data.get("frame_seq")
+                mp = self._frame_mappings.get(fseq) if isinstance(fseq, int) else None
+                if mp is None and self._latest_frame is not None:
+                    mp = Mapping.for_frame(self._latest_frame)
+                self.safety_started.emit(data, mp)
+            elif kind == "computer.safety.finished":
+                self.safety_finished.emit(data)
+            elif kind == "ink.draw":
+                mp = Mapping.for_frame(self._latest_frame) if self._latest_frame is not None else None
+                self.ink_received.emit(data, mp)
             elif kind == "error":
                 self.error_received.emit(str(data.get("code", "error")), str(data.get("message", "")))
             elif kind == "computer.commands":
                 await self._handle_commands(data.get("cmds") or [])
+
+    def _record_frame(self, frame: Frame) -> None:
+        self._seq = max(self._seq, frame.seq)
+        self._latest_frame = frame
+        self._frame_mappings[frame.seq] = Mapping.for_frame(frame)
+        if len(self._frame_mappings) > 16:
+            oldest = sorted(self._frame_mappings)[: len(self._frame_mappings) - 16]
+            for k in oldest:
+                self._frame_mappings.pop(k, None)
 
     async def _handle_commands(self, cmds: list[dict[str, Any]]) -> None:
         results = []
@@ -482,7 +532,29 @@ class _SessionWorker(QObject):
             if parsed is None or not hasattr(parsed, "verb"):
                 ok = False
                 err = getattr(parsed, "reason", "unrecognized command")
+            elif parsed.verb in ("clear", "point") or parsed.verb in draw_mod.ALL_DRAW_VERBS:
+                fseq = item.get("frame_seq")
+                mp = self._frame_mappings.get(fseq) if isinstance(fseq, int) else None
+                if mp is None and self._latest_frame is not None:
+                    mp = Mapping.for_frame(self._latest_frame)
+                if parsed.verb in draw_mod.ALL_DRAW_VERBS and parsed.verb != "erase" and not self.params.drawing_on:
+                    ok = False
+                    err = "draw_paused: the user turned drawing off"
+                else:
+                    self.draw_command.emit(parsed, mp)
             else:
+                if (
+                    parsed.verb not in ELEMENT_VERBS
+                    and "x" in parsed.args
+                    and "y" in parsed.args
+                    and self._latest_frame is not None
+                ):
+                    try:
+                        mp = Mapping.for_frame(self._latest_frame)
+                        gx, gy = mp.to_global(float(parsed.args["x"]), float(parsed.args["y"]))
+                        self.action_preview_point.emit(gx, gy, parsed.verb)
+                    except Exception:
+                        pass
                 use_live = mode in ("drive", "background") and self.params.mode != "guide"
                 ex = self._live_exec if use_live else self._dry_exec
                 if ex is None:
@@ -508,7 +580,7 @@ class _SessionWorker(QObject):
             while True:
                 seq += 1
                 frame = _blank_gray_frame(seq, time.monotonic())
-                self._latest_frame = frame
+                self._record_frame(frame)
                 self.capture_status.emit(True)
                 await self._send_media(KIND_JPEG, frame.jpeg)
                 await asyncio.sleep(0.5)
@@ -562,9 +634,9 @@ class _SessionWorker(QObject):
                         height=img.height,
                         t=t0,
                         seq=self._seq + 1,
-                        meta={"display": display.display_id, "mapping": Mapping.from_display(img.width, img.height, display)},
+                        display=display,
                     )
-                    self._latest_frame = frame
+                    self._record_frame(frame)
                     await self._send_media(KIND_JPEG, jpeg)
             except Exception as exc:
                 self.capture_status.emit(False)
@@ -580,12 +652,19 @@ class BrainSessionBridge(QObject):
     connected = Signal(dict)
     disconnected = Signal(str)
     label_updated = Signal(str)
+    label_detail = Signal(str, str)
     task_updated = Signal(dict)
     say_received = Signal(str)
     confirm_requested = Signal(dict)
     clock_reported = Signal(dict)
     error_received = Signal(str, str)
     capture_status = Signal(bool)
+    safety_started = Signal(dict, object)
+    safety_finished = Signal(dict)
+    ink_received = Signal(dict, object)
+    draw_command = Signal(object, object)
+    action_preview_point = Signal(float, float, str)
+    mic_level_updated = Signal(float)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -601,12 +680,19 @@ class BrainSessionBridge(QObject):
         worker.connected.connect(self.connected)
         worker.disconnected.connect(self.disconnected)
         worker.label_updated.connect(self.label_updated)
+        worker.label_detail.connect(self.label_detail)
         worker.task_updated.connect(self.task_updated)
         worker.say_received.connect(self.say_received)
         worker.confirm_requested.connect(self.confirm_requested)
         worker.clock_reported.connect(self.clock_reported)
         worker.error_received.connect(self.error_received)
         worker.capture_status.connect(self.capture_status)
+        worker.safety_started.connect(self.safety_started)
+        worker.safety_finished.connect(self.safety_finished)
+        worker.ink_received.connect(self.ink_received)
+        worker.draw_command.connect(self.draw_command)
+        worker.action_preview_point.connect(self.action_preview_point)
+        worker.mic_level_updated.connect(self.mic_level_updated)
         self._thread = thread
         self._worker = worker
         thread.start()

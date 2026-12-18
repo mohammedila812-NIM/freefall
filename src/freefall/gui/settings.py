@@ -29,7 +29,7 @@ from ..app_notes import AppNotes, AppNotesError
 from ..audio import local_speech
 from ..cli import _running_apps
 from ..config import load_config
-from . import autostart
+from . import autostart, speech
 from .keystore import KEY_ACCOUNTS, KeyStore
 from .settings_store import (
     PROVIDERS,
@@ -50,6 +50,7 @@ class SettingsDialog(QDialog):
     capture_changed = Signal()
     autostart_changed = Signal(bool)
     rerun_onboarding_requested = Signal()
+    test_speech_requested = Signal()
 
     def __init__(self, settings: GuiSettings, keystore: KeyStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -118,6 +119,36 @@ class SettingsDialog(QDialog):
         self._url_edit.editingFinished.connect(self._on_url_changed)
         bform.addRow("Brain URL:", self._url_edit)
         lay.addWidget(brain)
+
+        ov_box = QGroupBox("Companion & Overlay")
+        oform = QFormLayout(ov_box)
+        self._buddy_chk = QCheckBox("Show floating Drop companion")
+        self._buddy_chk.setChecked(self.settings.show_buddy)
+        self._buddy_chk.toggled.connect(self._on_buddy_toggled)
+        oform.addRow(self._buddy_chk)
+
+        self._follow_chk = QCheckBox("Follow mouse pointer when idle")
+        self._follow_chk.setChecked(self.settings.follow_cursor)
+        self._follow_chk.toggled.connect(self._on_follow_toggled)
+        oform.addRow(self._follow_chk)
+
+        self._speed_combo = QComboBox()
+        for sp_key, sp_lbl in (("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")):
+            self._speed_combo.addItem(sp_lbl, sp_key)
+        self._speed_combo.setCurrentIndex(max(0, self._speed_combo.findData(self.settings.buddy_speed)))
+        self._speed_combo.currentIndexChanged.connect(self._on_speed_changed)
+        oform.addRow("Glide speed:", self._speed_combo)
+
+        self._draw_chk = QCheckBox("Allow on-screen drawings and annotations")
+        self._draw_chk.setChecked(self.settings.drawing_on)
+        self._draw_chk.toggled.connect(self._on_drawing_toggled)
+        oform.addRow(self._draw_chk)
+
+        self._draw_vis_chk = QCheckBox("Let the model see its own drawings in capture")
+        self._draw_vis_chk.setChecked(self.settings.drawings_visible)
+        self._draw_vis_chk.toggled.connect(self._on_drawings_vis_toggled)
+        oform.addRow(self._draw_vis_chk)
+        lay.addWidget(ov_box)
 
         setup_btn = QPushButton("Run onboarding again…")
         setup_btn.clicked.connect(self.rerun_onboarding_requested)
@@ -198,18 +229,36 @@ class SettingsDialog(QDialog):
         sform.addRow("Spoken language:", self._lang_edit)
         lay.addWidget(stt_box)
 
-        tts_box = QGroupBox("Spoken replies (Windows SAPI)")
+        tts_box = QGroupBox("Spoken replies (Windows SAPI / OpenAI)")
         tform = QFormLayout(tts_box)
         self._tts_chk = QCheckBox("Speak answers aloud")
         self._tts_chk.setChecked(self.settings.voice_on)
         self._tts_chk.toggled.connect(self._on_tts_toggled)
         tform.addRow(self._tts_chk)
 
+        self._voice_engine_combo = QComboBox()
+        self._voice_engine_combo.addItem("On this PC (Windows SAPI)", "system")
+        self._voice_engine_combo.addItem("OpenAI (cloud, gpt-4o-mini-tts)", "openai")
+        eidx = max(0, self._voice_engine_combo.findData(self.settings.voice_engine))
+        self._voice_engine_combo.setCurrentIndex(eidx)
+        self._voice_engine_combo.currentIndexChanged.connect(self._on_voice_engine_changed)
+        tform.addRow("Voice engine:", self._voice_engine_combo)
+
+        self._voice_name_combo = QComboBox()
+        self._populate_voice_names()
+        self._voice_name_combo.currentIndexChanged.connect(self._on_voice_name_changed)
+        tform.addRow("Voice:", self._voice_name_combo)
+
         self._rate_slider = QSlider(Qt.Orientation.Horizontal)
         self._rate_slider.setRange(0, 100)
         self._rate_slider.setValue(int(self.settings.voice_rate * 100))
         self._rate_slider.valueChanged.connect(self._on_rate_changed)
         tform.addRow("Speech rate:", self._rate_slider)
+
+        self._test_tts_btn = QPushButton("Play a test reply")
+        self._test_tts_btn.clicked.connect(self.test_speech_requested)
+        tform.addRow("", self._test_tts_btn)
+        self._sync_tts_controls()
         lay.addWidget(tts_box)
         lay.addStretch(1)
         self._stack.addWidget(page)
@@ -423,8 +472,67 @@ class SettingsDialog(QDialog):
         self.settings.save()
         self.brain_settings_changed.emit()
 
+    def _sync_tts_controls(self) -> None:
+        on = self.settings.voice_on
+        self._voice_engine_combo.setEnabled(on)
+        self._voice_name_combo.setEnabled(on)
+        self._rate_slider.setEnabled(on)
+        self._test_tts_btn.setEnabled(on)
+
+    def _populate_voice_names(self) -> None:
+        self._voice_name_combo.blockSignals(True)
+        self._voice_name_combo.clear()
+        self._voice_name_combo.addItem("Default", "")
+        if self.settings.voice_engine == "openai":
+            for v in speech.CLOUD_VOICES:
+                self._voice_name_combo.addItem(v.capitalize(), v)
+        else:
+            for vid, desc in speech.list_sapi_voices():
+                self._voice_name_combo.addItem(desc, vid)
+        vidx = max(0, self._voice_name_combo.findData(self.settings.voice_name))
+        self._voice_name_combo.setCurrentIndex(vidx)
+        self._voice_name_combo.blockSignals(False)
+
+    def _on_buddy_toggled(self, checked: bool) -> None:
+        self.settings.show_buddy = checked
+        self.settings.save()
+        self.settings_changed.emit()
+
+    def _on_follow_toggled(self, checked: bool) -> None:
+        self.settings.follow_cursor = checked
+        self.settings.save()
+        self.settings_changed.emit()
+
+    def _on_speed_changed(self) -> None:
+        self.settings.buddy_speed = str(self._speed_combo.currentData() or "normal")
+        self.settings.save()
+        self.settings_changed.emit()
+
+    def _on_drawing_toggled(self, checked: bool) -> None:
+        self.settings.drawing_on = checked
+        self.settings.save()
+        self.capture_changed.emit()
+
+    def _on_drawings_vis_toggled(self, checked: bool) -> None:
+        self.settings.drawings_visible = checked
+        self.settings.save()
+        self.capture_changed.emit()
+
     def _on_tts_toggled(self, checked: bool) -> None:
         self.settings.voice_on = checked
+        self.settings.save()
+        self._sync_tts_controls()
+        self.settings_changed.emit()
+
+    def _on_voice_engine_changed(self) -> None:
+        self.settings.voice_engine = str(self._voice_engine_combo.currentData() or "system")
+        self.settings.voice_name = ""
+        self.settings.save()
+        self._populate_voice_names()
+        self.settings_changed.emit()
+
+    def _on_voice_name_changed(self) -> None:
+        self.settings.voice_name = str(self._voice_name_combo.currentData() or "")
         self.settings.save()
         self.settings_changed.emit()
 

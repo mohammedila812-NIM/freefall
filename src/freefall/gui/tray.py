@@ -22,6 +22,7 @@ class FreefallTray(QSystemTrayIcon):
     toggle_popover_requested = Signal()
     mode_selected = Signal(str)
     stop_requested = Signal()
+    clear_drawings_requested = Signal()
     settings_requested = Signal()
     history_requested = Signal()
     onboarding_requested = Signal()
@@ -55,6 +56,8 @@ class FreefallTray(QSystemTrayIcon):
             self._mode_actions[key] = act
 
         menu.addSeparator()
+        clear_act = menu.addAction("Clear Screen Drawings")
+        clear_act.triggered.connect(self.clear_drawings_requested)
         hist_act = menu.addAction("History…")
         hist_act.triggered.connect(self.history_requested)
         set_act = menu.addAction("Settings…")

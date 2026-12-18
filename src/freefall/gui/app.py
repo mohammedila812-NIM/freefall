@@ -11,10 +11,12 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import autostart
 from .brain_process import BrainProcessManager, parse_local_endpoint
+from .buddy_model import BuddyModel
 from .history import HistoryWindow
 from .hotkey import GlobalHotkeys
 from .keystore import KeyStore, brain_key_accounts
 from .onboarding import OnboardingWindow
+from .overlay import OverlayController
 from .popover import PopoverWindow
 from .session import BrainSessionBridge, SessionParams
 from .settings import SettingsDialog
@@ -29,6 +31,7 @@ from .settings_store import (
     provider_spec,
     write_readiness,
 )
+from .speech import SpeechEngine, make_speech_engine
 from .theme import APP_STYLESHEET
 from .tray import FreefallTray
 
@@ -43,6 +46,7 @@ class FreefallController(QObject):
         brain_url: str | None = None,
         use_tray: bool = True,
         show_window: bool = False,
+        use_overlay: bool = True,
     ) -> None:
         super().__init__(app)
         self.app = app
@@ -55,13 +59,22 @@ class FreefallController(QObject):
         self.session = BrainSessionBridge(self)
         self.hotkeys = GlobalHotkeys(self)
         self._use_tray = use_tray
+        self._use_overlay = use_overlay
 
-        self._status = "off"  # off | connecting | connected | unreachable
+        self._status = "off"  # off | connecting | ready | working | listening | error | unreachable
+        self._session_connected = False
         self._brain_specs: list[str] = []
         self._pending_texts: list[tuple[str, bool]] = []
         self._first_look_active = False
         self._hotkey_problem: str | None = None
         self._talking = False
+        self._speech_cfg: tuple[object, ...] | None = None
+        self.speech: SpeechEngine | None = None
+
+        self.buddy = BuddyModel()
+        self.buddy.on_stop = self.stop_current
+        self.buddy.on_confirm = self._on_overlay_confirm
+        self.overlay = OverlayController(self.buddy) if use_overlay else None
 
         self.popover = PopoverWindow()
         self.tray = FreefallTray(self.popover) if use_tray else None
@@ -75,6 +88,8 @@ class FreefallController(QObject):
         self._sync_ui()
         self._record_readiness()
 
+        if self.overlay:
+            self.overlay.show()
         if self.tray:
             self.tray.show()
 
@@ -91,18 +106,24 @@ class FreefallController(QObject):
         # Session signals
         self.session.connected.connect(self._on_session_connected)
         self.session.disconnected.connect(self._on_session_disconnected)
-        self.session.label_updated.connect(self._on_label_updated)
+        self.session.label_detail.connect(self._on_label_detail)
         self.session.task_updated.connect(self._on_task_updated)
         self.session.say_received.connect(self._on_say)
         self.session.confirm_requested.connect(self._on_confirm_requested)
         self.session.error_received.connect(self._on_session_error)
+        self.session.safety_started.connect(self._on_safety_started)
+        self.session.safety_finished.connect(self._on_safety_finished)
+        self.session.ink_received.connect(self.buddy.apply_ink_event)
+        self.session.draw_command.connect(self.buddy.apply_draw_command)
+        self.session.action_preview_point.connect(self._on_action_preview)
+        self.session.mic_level_updated.connect(self.buddy.set_mic_level)
 
         # Popover signals
         self.popover.ask_submitted.connect(lambda text: self.ask(text))
         self.popover.stop_requested.connect(self.stop_current)
         self.popover.mode_changed.connect(self.set_mode)
         self.popover.retry_requested.connect(self.connect_brain)
-        self.popover.confirm_replied.connect(self.session.reply_confirm)
+        self.popover.confirm_replied.connect(self._on_popover_confirm)
         self.popover.open_settings_requested.connect(self.show_settings)
         self.popover.open_history_requested.connect(self.show_history)
         self.popover.open_onboarding_requested.connect(self.show_onboarding)
@@ -113,6 +134,7 @@ class FreefallController(QObject):
             self.tray.toggle_popover_requested.connect(self.toggle_popover)
             self.tray.mode_selected.connect(self.set_mode)
             self.tray.stop_requested.connect(self.stop_current)
+            self.tray.clear_drawings_requested.connect(self.buddy.clear_ink)
             self.tray.settings_requested.connect(self.show_settings)
             self.tray.history_requested.connect(self.show_history)
             self.tray.onboarding_requested.connect(self.show_onboarding)
@@ -181,10 +203,46 @@ class FreefallController(QObject):
         rec = self._active_recipients()
         self.popover.sync_settings(self.settings, rec)
         self.popover.update_tasks(self.history.tasks)
+        self.buddy.visible = self.settings.show_buddy
+        self.buddy.follow_pointer = self.settings.follow_cursor
+        self.buddy.speed = self.settings.buddy_speed
+        self.buddy.drawings_paused = not self.settings.drawing_on
+        if self.overlay:
+            self.overlay.set_visible_to_capture(self.settings.drawings_visible and self.settings.capture_mode == "screen")
+        self._rebuild_speech()
         if self.tray:
             self.tray.set_mode(self.settings.mode)
         if self.history_win and self.history_win.isVisible():
             self.history_win.refresh()
+
+    def _rebuild_speech(self) -> None:
+        oai_key = self.keystore.get("OPENAI_API_KEY") if (self.settings.voice_on and self.settings.voice_engine == "openai") else None
+        sig = (
+            self.settings.voice_on,
+            self.settings.voice_engine,
+            self.settings.voice_name,
+            self.settings.voice_rate,
+            bool(oai_key),
+        )
+        if sig == self._speech_cfg:
+            return
+        self._speech_cfg = sig
+        old, self.speech = self.speech, None
+        if old is not None:
+            old.close()
+        self.speech = make_speech_engine(
+            self.settings.voice_on,
+            engine=self.settings.voice_engine,
+            voice=self.settings.voice_name,
+            rate=self.settings.voice_rate,
+            openai_key=oai_key,
+            on_error=lambda msg: self.tray.notify("Freefall Voice", msg, error=True) if self.tray else None,
+        )
+
+    def play_test_reply(self) -> None:
+        self._rebuild_speech()
+        if self.speech is not None:
+            self.speech.speak("Freefall is ready. Spoken replies are working on this Windows PC.")
 
     def _set_status(self, state: str, label: str, note: str | None = None, *, retryable: bool = False) -> None:
         self._status = state
@@ -238,9 +296,11 @@ class FreefallController(QObject):
         self._brain_specs = [s for s in (data.get("provider"), data.get("decider"), data.get("stt")) if s]
         if not self._first_look_active and not self._disclosure_ok():
             self.session.stop()
+            self._session_connected = False
             self._set_status("offline", "Consent needed", "Brain uses a new service; confirm in Setup.")
             self.show_onboarding(step=2)
             return
+        self._session_connected = True
         self._set_status("ready", "Ready", self.brain.moved_note)
         self._sync_ui()
         pending = list(self._pending_texts)
@@ -249,9 +309,12 @@ class FreefallController(QObject):
             self.session.send_text(text, replay=replay)
 
     def _on_session_disconnected(self, reason: str) -> None:
+        self._session_connected = False
         self._set_status("offline", "Not reachable", reason, retryable=True)
+        self.buddy.set_state("idle", "")
 
-    def _on_label_updated(self, label: str) -> None:
+    def _on_label_detail(self, label: str, detail: str) -> None:
+        self.buddy.set_label(label, detail or None)
         low = label.lower()
         if low in ("working", "thinking"):
             self._set_status("working", label)
@@ -261,6 +324,23 @@ class FreefallController(QObject):
             self._set_status("error", "Error")
         else:
             self._set_status("ready", "Ready" if low == "idle" else label)
+
+    def _on_safety_started(self, data: dict, mp) -> None:
+        target = data.get("target")
+        if isinstance(target, dict) and mp is not None and "x" in target and "y" in target:
+            gx, gy = mp.to_global(float(target["x"]), float(target["y"]))
+            self.buddy.preview((gx, gy))
+
+    def _on_safety_finished(self, data: dict) -> None:
+        outcome = data.get("outcome")
+        if outcome == "block" or data.get("withdrawn"):
+            self.buddy.cancel_preview()
+        if outcome == "block":
+            self.buddy.show_error(str(data.get("reason") or "Blocked for safety"))
+
+    def _on_action_preview(self, gx: float, gy: float, verb: str) -> None:
+        if verb in ("click", "double", "drag", "move"):
+            self.buddy.fly((gx, gy))
 
     def _on_task_updated(self, data: dict) -> None:
         tid = str(data.get("task_id") or "")
@@ -284,6 +364,8 @@ class FreefallController(QObject):
         )
         self.history.upsert(rec)
         self._sync_ui()
+        if rec.state == "done" and self.buddy.state != "error":
+            self.buddy.set_state("done")
         if self._first_look_active and rec.state in ("done", "stopped", "failed"):
             self._first_look_active = False
             msg = "First look finished: 'scroll down' planned in dry-run (no input sent)."
@@ -295,6 +377,9 @@ class FreefallController(QObject):
 
     def _on_say(self, text: str) -> None:
         self.popover.show_answer(text)
+        self.buddy.say(text)
+        if self.speech is not None:
+            self.speech.speak(text)
         if self.tray and not self.popover.isVisible():
             self.tray.notify("Freefall", text[:180])
 
@@ -303,11 +388,27 @@ class FreefallController(QObject):
         desc = str(data.get("summary") or data.get("line") or "Confirm action?")
         if cid:
             self.popover.show_confirmation(cid, desc, self.settings.countdown)
+            self.buddy.request_confirm(cid, desc, float(self.settings.countdown))
             if self.tray:
                 self.tray.notify("Freefall needs confirmation", desc)
 
+    def _on_popover_confirm(self, cid: str, approved: bool) -> None:
+        if self.buddy.confirm and self.buddy.confirm.confirm_id == cid:
+            self.buddy.confirm = None
+            if not approved:
+                self.buddy.cancel_preview()
+        self.session.reply_confirm(cid, approved)
+
+    def _on_overlay_confirm(self, cid: str, approved: bool) -> None:
+        if hasattr(self.popover, "_confirm_id") and self.popover._confirm_id == cid:
+            self.popover._confirm_timer.stop()
+            self.popover._confirm_id = None
+            self.popover._confirm_box.hide()
+        self.session.reply_confirm(cid, approved)
+
     def _on_session_error(self, code: str, message: str) -> None:
         self._set_status("error", "Error", f"{code}: {message}", retryable=True)
+        self.buddy.show_error(message or code)
         if self.tray:
             self.tray.notify("Freefall Error", message or code, error=True)
 
@@ -315,7 +416,7 @@ class FreefallController(QObject):
         cleaned = text.strip()
         if not cleaned:
             return
-        if self._status == "connected" and self._disclosure_ok():
+        if self._session_connected and self._disclosure_ok():
             self.session.send_text(cleaned, replay=replay)
         else:
             self._pending_texts.append((cleaned, replay))
@@ -324,6 +425,9 @@ class FreefallController(QObject):
 
     def stop_current(self) -> None:
         self._pending_texts.clear()
+        if self.speech is not None:
+            self.speech.stop()
+        self.buddy.clear_ink()
         self.session.send_user_stop()
 
     def set_mode(self, mode: str) -> None:
@@ -340,12 +444,14 @@ class FreefallController(QObject):
         self.settings.mode = mode
         self.settings.save()
         self._sync_ui()
-        if self._status == "connected":
+        if self._session_connected:
             self.connect_brain()
 
     def _on_talk_pressed(self) -> None:
         if self._talking:
             return
+        if self.speech is not None:
+            self.speech.stop()
         ok, err = self.session.start_audio()
         if not ok:
             if self.tray and err:
@@ -353,6 +459,7 @@ class FreefallController(QObject):
             return
         self._talking = True
         self._set_status("listening", "Listening")
+        self.buddy.set_state("listening")
 
     def _on_talk_released(self) -> None:
         if not self._talking:
@@ -360,6 +467,7 @@ class FreefallController(QObject):
         self._talking = False
         self.session.stop_audio()
         self._set_status("working", "Thinking")
+        self.buddy.set_state("thinking")
 
     def _on_brain_settings_changed(self) -> None:
         self._record_readiness()
@@ -368,7 +476,7 @@ class FreefallController(QObject):
             self.session.stop()
             self.brain.stop()
             return
-        if self.brain.running or self._status == "connected":
+        if self.brain.running or self._session_connected:
             self.brain.stop()
             self.connect_brain()
 
@@ -393,6 +501,7 @@ class FreefallController(QObject):
             self.settings_dlg.brain_settings_changed.connect(self._on_brain_settings_changed)
             self.settings_dlg.shortcuts_changed.connect(self._on_shortcuts_changed)
             self.settings_dlg.capture_changed.connect(lambda: self.connect_brain() if self._disclosure_ok() else None)
+            self.settings_dlg.test_speech_requested.connect(self.play_test_reply)
             self.settings_dlg.rerun_onboarding_requested.connect(lambda: self.show_onboarding(step=0))
         self.settings_dlg.set_shortcut_feedback(self.settings.talk_shortcut, self._hotkey_problem)
         self.settings_dlg.show()
@@ -447,6 +556,11 @@ class FreefallController(QObject):
 
     def shutdown(self) -> None:
         self.hotkeys.unregister_all()
+        if self.speech is not None:
+            self.speech.close()
+            self.speech = None
+        if self.overlay is not None:
+            self.overlay.close()
         self.session.stop()
         self.brain.stop()
 
