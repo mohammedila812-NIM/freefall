@@ -200,11 +200,16 @@ class _SessionWorker(QObject):
 
     def request_stop(self) -> None:
         self._ready.wait(timeout=1.0)
-        if self._loop and self._stop_event:
-            self._loop.call_soon_threadsafe(self._stop_event.set)
+        loop = self._loop
+        if loop and self._stop_event and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                pass
 
     def send_text(self, text: str, replay: bool = False) -> None:
-        if not self._loop:
+        loop = self._loop
+        if not loop or loop.is_closed():
             return
         pt = None
         try:
@@ -215,12 +220,16 @@ class _SessionWorker(QObject):
         payload = {"text": text, "replay": replay}
         if pt:
             payload["pointer"] = pt
-        self._loop.call_soon_threadsafe(
-            lambda: asyncio.create_task(self._send_json("input.text.append", payload))
-        )
+        try:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self._send_json("input.text.append", payload))
+            )
+        except RuntimeError:
+            pass
 
     def send_user_stop(self) -> None:
-        if not self._loop:
+        loop = self._loop
+        if not loop or loop.is_closed():
             return
 
         def _do() -> None:
@@ -229,16 +238,23 @@ class _SessionWorker(QObject):
                 self._live_exec.release_all()
             asyncio.create_task(self._send_json("computer.input.nack", {"reason": "user_stop"}))
 
-        self._loop.call_soon_threadsafe(_do)
+        try:
+            loop.call_soon_threadsafe(_do)
+        except RuntimeError:
+            pass
 
     def reply_confirm(self, confirm_id: str, approved: bool) -> None:
-        if not self._loop:
+        loop = self._loop
+        if not loop or loop.is_closed():
             return
-        self._loop.call_soon_threadsafe(
-            lambda: asyncio.create_task(
-                self._send_json("confirm.reply", {"confirm_id": confirm_id, "approved": bool(approved)})
+        try:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(
+                    self._send_json("confirm.reply", {"confirm_id": confirm_id, "approved": bool(approved)})
+                )
             )
-        )
+        except RuntimeError:
+            pass
 
     def start_audio(self) -> tuple[bool, str | None]:
         """Start streaming microphone PCM16 chunks at 16 kHz mono. Returns `(ok, error)`."""
@@ -398,7 +414,12 @@ class _SessionWorker(QObject):
                         task.cancel()
                     if capture_task:
                         capture_task.cancel()
-                    await asyncio.gather(*pending, *( [capture_task] if capture_task else [] ), return_exceptions=True)
+                    await asyncio.gather(*pending, *([capture_task] if capture_task else []), return_exceptions=True)
+                    for task in done:
+                        if not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None:
+                                raise exc
                 finally:
                     self._ws = None
         except asyncio.CancelledError:

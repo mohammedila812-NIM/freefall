@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -411,3 +412,21 @@ def write_readiness(
     target = path or app_status.status_path()
     _atomic_write_json(target, payload)
     return target
+
+
+def check_uia_trusted(timeout: float = 2.0) -> bool:
+    """Probe Windows UI Automation off the Qt STA thread to avoid COM reentrancy warnings."""
+    result = [False]
+
+    def _probe() -> None:
+        try:
+            from ..act import ax
+
+            result[0] = bool(ax.is_trusted())
+        except Exception:
+            result[0] = False
+
+    thread = threading.Thread(target=_probe, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return result[0]

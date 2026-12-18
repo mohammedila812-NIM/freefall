@@ -17,12 +17,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..act import ax
 from ..cli import _running_apps
 from .keystore import KeyStore
 from .settings_store import (
     PROVIDERS,
     GuiSettings,
+    check_uia_trusted,
     compute_recipients,
     disclosure_summary,
     provider_spec,
@@ -337,7 +337,7 @@ class OnboardingWindow(QDialog):
             screen_txt = "ok (mss)"
         except Exception as exc:
             screen_txt = f"unavailable ({exc})"
-        uia_txt = "ok (Windows UI Automation)" if ax.is_trusted() else "unavailable"
+        uia_txt = "ok (Windows UI Automation)" if check_uia_trusted() else "unavailable"
         try:
             import sounddevice  # noqa: F401
 

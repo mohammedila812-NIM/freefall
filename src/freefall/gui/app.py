@@ -23,6 +23,7 @@ from .settings_store import (
     HistoryStore,
     TaskRecord,
     TaskStepRecord,
+    check_uia_trusted,
     compute_recipients,
     disclosure_accepted,
     provider_spec,
@@ -160,12 +161,7 @@ class FreefallController(QObject):
             screen_ok = True
         except Exception:
             screen_ok = False
-        try:
-            from ..act import ax
-
-            uia_ok = ax.is_trusted()
-        except Exception:
-            uia_ok = False
+        uia_ok = check_uia_trusted()
         try:
             import sounddevice  # noqa: F401
 
