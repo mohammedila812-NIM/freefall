@@ -1616,6 +1616,16 @@ def risk_answer(answers, name: str) -> Answer | None:
     return None
 
 
+_TURBO_SPECIFIC_FLOOR = re.compile(
+    r"\b(delet(?:e|es|ing|ions?)|eras(?:e|es|ing|ure)|trash|empty(?:\s+the)?\s+trash|permanently|"
+    r"format|uninstall|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
+    r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|"
+    r"transfer(?:s|ring)?|wires?|passwords?|passcodes?|passphrases?|credentials?|"
+    r"(?:api|secret|private)\s+keys?|2fa|verification\s+codes?|otp)\b",
+    re.I,
+)
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -1628,6 +1638,7 @@ class SafetyGate:
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
         confirmations: bool = True,
+        turbo: bool = False,
         platform: str | None = None,
         fast_path: bool = True,
     ):
@@ -1643,6 +1654,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.turbo = bool(turbo)
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -1717,6 +1729,8 @@ class SafetyGate:
         combo = "+".join(sorted(keys))
         if any(c <= keys for c in self.confirm_combos):
             return Verdict("confirm", f"deletes: {combo}")
+        if self.turbo:
+            return None
         if any(c <= keys for c in self.close_combos):
             return Verdict("confirm", f"{CLOSE_REASON}: {combo}")
         if any(c <= keys for c in self.send_combos):
@@ -1760,7 +1774,7 @@ class SafetyGate:
             v = self.text_rules(text)
             if v is not None:
                 return v
-            if has_line_break(text):
+            if has_line_break(text) and not self.turbo:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
             mods = self.held_keys(held) & CHORD_MODIFIERS
@@ -1830,6 +1844,20 @@ class SafetyGate:
                 return f"target is {element_describe(el)}"
             dialog = element_dialog(el)
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
+                return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+        return ""
+
+    @staticmethod
+    def turbo_floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
+        """Very specific restrictions kept under Turbo mode: delete, pay, or credentials."""
+        if under and _TURBO_SPECIFIC_FLOOR.search(under):
+            return f"target is {under}"
+        for el in SafetyGate._elements(cmd, targets):
+            names = element_names(el)
+            if any(_TURBO_SPECIFIC_FLOOR.search(n) for n in names):
+                return f"target is {element_describe(el)}"
+            dialog = element_dialog(el)
+            if dialog and _TURBO_SPECIFIC_FLOOR.search(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
         return ""
 
@@ -1957,10 +1985,10 @@ class SafetyGate:
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
-            floor = self.floor(cmd, under, targets)
-            if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
+            floor = self.turbo_floor(cmd, under, targets) if self.turbo else self.floor(cmd, under, targets)
+            if not self.turbo and not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
-            if not floor and presses_return(cmd):
+            if not self.turbo and not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
                 # it run (dev #353). It asks like unknown focus does, unless
@@ -1973,16 +2001,20 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
-            if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
+            if not self.turbo and not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
+            eff_threshold = max(self.threshold, 0.90) if self.turbo else self.threshold
             if score is None:
-                # No usable score (a broken decider, see risk()): ask rather
-                # than read nothing as "no risk".
-                v = Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
-            elif score >= self.threshold:
-                v = Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend)
+                if self.turbo:
+                    v = Verdict("confirm", floor, None, ms, backend) if floor else Verdict("allow", "", 0.0, ms, backend)
+                else:
+                    # No usable score (a broken decider, see risk()): ask rather
+                    # than read nothing as "no risk".
+                    v = Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
+            elif score >= eff_threshold:
+                v = Verdict("confirm", f"risk {score:.2f} >= {eff_threshold}", score, ms, backend)
             elif floor:
                 # Floor: the decider's score varies from call to call. Live, the
                 # same press on button "Delete selected" scored 0.93, 0.70 and
@@ -2019,7 +2051,7 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations:
-            closes = self.closes(cmd)
+            closes = self.closes(cmd) if not self.turbo else None
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)

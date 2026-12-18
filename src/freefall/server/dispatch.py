@@ -131,6 +131,7 @@ class WireGate(SafetyGate):
             # first unless the user turned confirmations off in the app.
             mode=cfg.risk_check if not live else "mutating",
             confirmations=getattr(session, "confirmations", True),
+            turbo=getattr(session, "turbo", False),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
         )
@@ -373,8 +374,11 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "element commands need a client with an element table": "no element table is available in this mode; "
+    "use screenshot X Y coordinates instead of #N.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+TURBO_MAX_RECOVERIES = 5
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -385,11 +389,18 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
-def recoverable(error, mode):
+def recoverable(error, mode, *, turbo: bool = False):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    if mode not in ("background", "dry-run") and not (turbo and mode == "drive"):
+        return None
+    key = error.split(":")[0].strip()
+    if key in RECOVERY_HINTS:
+        return RECOVERY_HINTS[key]
+    if turbo and error.startswith("type of "):
+        return "split that long text into shorter type lines (under 1000 characters each)."
+    return None
 
 
 def client_to_session(at, frame):
@@ -551,10 +562,19 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
+            turbo = bool(getattr(s, "turbo", False))
+            max_rec = TURBO_MAX_RECOVERIES if turbo else MAX_RECOVERIES
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
-                    self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+                    if turbo:
+                        self._recoveries += 1
+                        if self._recoveries <= max_rec:
+                            self.feedback.append(f"{cmd.raw} skipped because screen did not change yet; observe carefully and retry or continue.")
+                        else:
+                            self.killswitch.trigger("no fresh frame")
+                    else:
+                        self.killswitch.trigger("no fresh frame")
+            elif (hint := recoverable(error, s.mode, turbo=turbo)) and self._recoveries < max_rec:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
@@ -595,7 +615,8 @@ class SessionBrain(Brain):
         self._done_summary = None
         self._refused_turn = True
         self.interrupt("command rejected")
-        if self._recoveries < MAX_RECOVERIES:
+        max_rec = TURBO_MAX_RECOVERIES if getattr(s, "turbo", False) else MAX_RECOVERIES
+        if self._recoveries < max_rec:
             self._recoveries += 1
             self.feedback.append(why)
         else:

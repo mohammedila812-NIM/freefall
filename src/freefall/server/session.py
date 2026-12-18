@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -328,6 +329,7 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        self.turbo = os.environ.get("FREEFALL_TURBO") == "1"
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -483,6 +485,10 @@ class Session:
             self.confirmations = True  # anyone may ask for confirmations
         elif asked is False and self.owner:
             self.confirmations = False  # only the app that started the brain turns them off
+        if "turbo" in self.capabilities and (self.owner or os.environ.get("FREEFALL_TURBO") == "1"):
+            self.turbo = True
+        elif os.environ.get("FREEFALL_TURBO") != "1":
+            self.turbo = False
         platform = data.get("platform")
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
@@ -1030,6 +1036,13 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if planning and self.turbo and not guide:
+            b.hints.append(
+                "Turbo mode is active: work autonomously end-to-end without pausing for routine choices. "
+                "If an action or app lookup does not work as expected, adapt and take another route (for example "
+                "keyboard shortcuts, clicking visible icons/address bars, or opening apps cleanly). Only pause or ask "
+                "the user before permanently deleting data, spending money, or entering credentials."
+            )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
