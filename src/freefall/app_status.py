@@ -13,25 +13,44 @@ not for the terminal.
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-STATUS_FILE = Path("Library/Application Support/Freefall/readiness.json")
+from platformdirs import user_data_dir
+
+STATUS_FILE = Path("Library") / "Application Support" / "Freefall" / "readiness.json"
 APP_PLACES = (Path("/Applications/Freefall.app"), Path("Applications/Freefall.app"))
 SETTINGS = "System Settings > Privacy & Security"
 
 
 def status_path(home: Path | None = None) -> Path:
+    if sys.platform == "win32":
+        if home is not None:
+            return home / "AppData" / "Roaming" / "Freefall" / "readiness.json"
+        return Path(user_data_dir("Freefall", appauthor=False, roaming=True)) / "readiness.json"
     return (home or Path.home()) / STATUS_FILE
 
 
 def installed_app(home: Path | None = None) -> Path | None:
-    """Freefall.app in /Applications or ~/Applications, else None."""
+    """Installed Freefall desktop app, else None."""
     home = home or Path.home()
-    for place in APP_PLACES:
+    places = APP_PLACES
+    if sys.platform == "win32" and APP_PLACES == (
+        Path("/Applications/Freefall.app"),
+        Path("Applications/Freefall.app"),
+    ):
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        places = (
+            local_app / "Programs" / "Freefall" / "Freefall.exe",
+            prog_files / "Freefall" / "Freefall.exe",
+        )
+    for place in places:
         path = place if place.is_absolute() else home / place
-        if path.is_dir():
+        if path.exists():
             return path
     return None
 
@@ -79,6 +98,10 @@ def report(status: dict | None, app: Path | None, now: float | None = None) -> t
     if status is None:
         if app is None:
             return ["Freefall.app: not found in /Applications or ~/Applications (CLI only)."], []
+        if sys.platform == "win32" and app.suffix.lower() == ".exe":
+            return [f"Freefall at {app}: no readiness check recorded yet."], [
+                f"Open {app.name} once so it records its readiness, then run freefall doctor again."
+            ]
         return [f"Freefall.app at {app}: no check recorded yet."], [
             "Open Freefall.app once (open -a Freefall) so it records its own permissions, then run freefall doctor again. "
             "The permissions listed at the top belong to this terminal, not to Freefall.app."

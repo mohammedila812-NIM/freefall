@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.metadata
+import locale
 import os
 import shutil
 import sys
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 import httpx
+from platformdirs import user_data_dir
 
 RATE = 16_000
 THREADS = 4  # more is slower for Parakeet on the machines measured
@@ -179,8 +181,14 @@ def models_root() -> Path:
     if root:
         return Path(root).expanduser()
     if sys.platform == "darwin":
-        return Path.home() / "Library/Application Support/Freefall/models"
-    return Path.home() / ".freefall/models"
+        return Path.home() / "Library" / "Application Support" / "Freefall" / "models"
+    if sys.platform == "win32":
+        appdata = Path(user_data_dir("Freefall", appauthor=False, roaming=True)) / "models"
+        legacy = Path.home() / ".freefall" / "models"
+        if not appdata.exists() and legacy.is_dir():
+            return legacy
+        return appdata
+    return Path.home() / ".freefall" / "models"
 
 
 def model_dir(spec: str) -> Path:
@@ -189,7 +197,11 @@ def model_dir(spec: str) -> Path:
 
 def other_copies() -> list[Path]:
     """Model folders of another app that may hold the same files (Handy)."""
-    return [Path.home() / "Library/Application Support/com.pais.handy/models"] if sys.platform == "darwin" else []
+    if sys.platform == "darwin":
+        return [Path.home() / "Library" / "Application Support" / "com.pais.handy" / "models"]
+    if sys.platform == "win32":
+        return [Path(user_data_dir("com.pais.handy", appauthor=False, roaming=True)) / "models"]
+    return []
 
 
 def python_supported() -> bool:
@@ -329,6 +341,19 @@ def language(supported: tuple[str, ...]) -> str:
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
             pass
+    elif sys.platform == "win32":
+        try:
+            import ctypes
+
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            win_loc = locale.windows_locale.get(lang_id)
+            if win_loc:
+                wanted.append(win_loc)
+        except Exception:
+            pass
+        loc = locale.getlocale()[0]
+        if loc:
+            wanted.append(loc)
     wanted.append(os.environ.get("LANG", ""))
     for tag in wanted:
         code = tag.replace("_", "-").split("-")[0].lower()

@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from platformdirs import user_config_dir, user_data_dir
+
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openai": ["OPENAI_API_KEY"],
@@ -70,10 +72,28 @@ FREEFALL_ENVS = {
 # path that is a device or a runaway file cannot be pulled into memory.
 MAX_CONFIG_BYTES = 1024 * 1024
 CWD_CONFIG = Path("freefall.toml")
-CONFIG_PATHS = [
-    Path.home() / ".config" / "freefall" / "config.toml",
-    CWD_CONFIG,
-]
+
+
+def _default_config_paths() -> list[Path]:
+    paths: list[Path] = []
+    if sys.platform == "win32":
+        paths.append(Path(user_config_dir("freefall", appauthor=False, roaming=True)) / "config.toml")
+    paths.append(Path.home() / ".config" / "freefall" / "config.toml")
+    paths.append(CWD_CONFIG)
+    return paths
+
+
+def _default_data_dir() -> str:
+    if sys.platform == "win32":
+        appdata = Path(user_data_dir("freefall", appauthor=False, roaming=True))
+        legacy = Path.home() / ".freefall"
+        if not appdata.exists() and legacy.is_dir():
+            return str(legacy)
+        return str(appdata)
+    return str(Path.home() / ".freefall")
+
+
+CONFIG_PATHS = _default_config_paths()
 # A config file in the working directory can ride along with a cloned repo.
 # It may not reroute API traffic, screen frames or voice (provider, stt,
 # live_provider, grounder, decider), pick which env vars are
@@ -288,7 +308,7 @@ class Config:
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
-    data_dir: str = str(Path.home() / ".freefall")
+    data_dir: str = field(default_factory=_default_data_dir)
     # Per-app notes (data_dir/app-notes.json, `freefall notes`): sent to the
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).
