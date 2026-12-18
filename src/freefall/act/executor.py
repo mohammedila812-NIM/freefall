@@ -16,6 +16,46 @@ from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+_CLICK_HOLD_MAX_MS = 120
+_APP_WAIT_MAX_MS = 10_000
+
+
+def parse_app_waits(spec: str) -> dict[str, int]:
+    """Parse `'chrome.exe=400, msedge.exe=500'` or newline entries into `{app_lower: ms}`."""
+    out: dict[str, int] = {}
+    if not spec:
+        return out
+    for raw_part in str(spec).replace("\n", ",").split(","):
+        part = raw_part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, val = part.partition("=")
+        key = name.strip().lower()
+        if not key:
+            continue
+        try:
+            ms = int(float(val.strip()))
+        except ValueError:
+            continue
+        out[key] = max(0, min(_APP_WAIT_MAX_MS, ms))
+    return out
+
+
+def match_app_wait_ms(app_name: str | None, waits: dict[str, int]) -> int:
+    """Return configured wait ms for `app_name` (exact, stem, or case-insensitive match)."""
+    if not app_name or not waits:
+        return 0
+    low = app_name.strip().lower()
+    if low in waits:
+        return waits[low]
+    stem = low[:-4] if low.endswith(".exe") else low
+    if stem in waits:
+        return waits[stem]
+    for k, ms in waits.items():
+        k_stem = k[:-4] if k.endswith(".exe") else k
+        if k_stem and (k_stem == stem or k_stem in low):
+            return ms
+    return 0
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -49,11 +89,74 @@ class Executor:
         self.killswitch = killswitch or KillSwitch()
         self.live = live
         self.user_event_count: Callable[[], int] | None = None
+        self.click_hold_ms: int = 0
+        self.post_click_wait_ms: int = 0
+        self.app_waits_ms: dict[str, int] = {}
+        self.front_app_fn: Callable[[], str | None] | None = None
+        self.pointer_snap_fn: Callable[[float, float], tuple[float, float]] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+
+    def effective_wait_ms(self, cmd: Command, *, app_hint: str | None = None) -> int:
+        """Minimum post-action wait (ms) honoring global click wait and custom process/app waits."""
+        if not self.live:
+            return 0
+        verb = cmd.verb
+        if verb == "open":
+            base = max(self.post_click_wait_ms, 250) if (self.post_click_wait_ms > 0 or self.app_waits_ms) else 0
+            target = app_hint if app_hint is not None else cmd.args.get("text", "")
+            custom = match_app_wait_ms(target, self.app_waits_ms)
+            if not custom and self.front_app_fn is not None:
+                try:
+                    custom = match_app_wait_ms(self.front_app_fn(), self.app_waits_ms)
+                except Exception:
+                    custom = 0
+            return max(base, custom)
+        if verb in ("click", "double"):
+            custom = 0
+            if self.front_app_fn is not None and self.app_waits_ms:
+                try:
+                    custom = match_app_wait_ms(self.front_app_fn(), self.app_waits_ms)
+                except Exception:
+                    custom = 0
+            return max(self.post_click_wait_ms, custom)
+        if verb == "press":
+            keys = set(cmd.args.get("keys") or ())
+            if keys & {"return", "cmd", "tab"} and (self.post_click_wait_ms > 0 or self.app_waits_ms):
+                custom = 0
+                if self.front_app_fn is not None and self.app_waits_ms:
+                    try:
+                        custom = match_app_wait_ms(self.front_app_fn(), self.app_waits_ms)
+                    except Exception:
+                        custom = 0
+                return max(min(self.post_click_wait_ms, 250), custom)
+        return 0
+
+    def _refine_click_events(self, cmd: Command, evs: list[OSEvent]) -> list[OSEvent]:
+        if not self.live or cmd.verb not in ("click", "double"):
+            return evs
+        if self.pointer_snap_fn is not None:
+            for ev in evs:
+                if ev.kind in ("mouse_move", "mouse_down", "mouse_up") and ev.x is not None and ev.y is not None:
+                    sx, sy = self.pointer_snap_fn(ev.x, ev.y)
+                    ev.x, ev.y = sx, sy
+                    break
+            if len(evs) > 1 and evs[0].x is not None and evs[0].y is not None:
+                for ev in evs[1:]:
+                    if ev.kind in ("mouse_move", "mouse_down", "mouse_up"):
+                        ev.x, ev.y = evs[0].x, evs[0].y
+        hold_ms = max(0, min(_CLICK_HOLD_MAX_MS, int(self.click_hold_ms)))
+        if hold_ms <= 0:
+            return evs
+        paced: list[OSEvent] = []
+        for idx, ev in enumerate(evs):
+            paced.append(ev)
+            if ev.kind == "mouse_down" and idx + 1 < len(evs) and evs[idx + 1].kind == "mouse_up":
+                paced.append(OSEvent("sleep", ms=hold_ms))
+        return paced
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -65,9 +168,14 @@ class Executor:
             if sys.platform == "win32":
                 from .open_win import open_target
 
-                res.error = open_target(cmd.args.get("text", ""))
+                target = cmd.args.get("text", "")
+                res.error = open_target(target)
                 res.posted_t = self.clock.now()
                 res.injected = res.error is None
+                if res.error is None:
+                    wait_ms = self.effective_wait_ms(cmd, app_hint=target)
+                    if wait_ms > 0 and not self.killswitch.stopped:
+                        await asyncio.sleep(wait_ms / 1000.0)
                 return res
             # Opening apps and folders is done by the Freefall app client.
             res.error = "open needs the Freefall app client"
@@ -96,7 +204,7 @@ class Executor:
                 return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
-            res.events = plan_events(cmd, mapping, deepcopy(self.held))
+            res.events = self._refine_click_events(cmd, plan_events(cmd, mapping, deepcopy(self.held)))
         except Exception as exc:
             res.error = str(exc)
             return res
@@ -109,6 +217,10 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        if res.injected:
+            wait_ms = self.effective_wait_ms(cmd)
+            if wait_ms > 0 and not self.killswitch.stopped:
+                await asyncio.sleep(wait_ms / 1000.0)
         return res
 
     async def _post_events(self, res: ExecResult) -> None:

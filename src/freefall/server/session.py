@@ -1022,7 +1022,11 @@ class Session:
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
-                app_response_timeout_s=cfg.app_response_timeout_s,
+                app_response_timeout_s=(
+                    max(cfg.app_response_timeout_s, 2.5)
+                    if (not self.local and self.platform == "windows")
+                    else cfg.app_response_timeout_s
+                ),
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
                 guide=guide,
@@ -1043,6 +1047,12 @@ class Session:
                 "keyboard shortcuts, clicking visible icons/address bars, or opening apps cleanly). Only pause or ask "
                 "the user before permanently deleting data, spending money, or entering credentials."
             )
+        if planning and not guide:
+            from ..capture.coord_calibrator import calibration_prompt_hint
+
+            cal_hint = calibration_prompt_hint(self.ring.newest())
+            if cal_hint:
+                b.hints.append(cal_hint)
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
