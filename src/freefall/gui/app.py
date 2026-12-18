@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import autostart
@@ -32,7 +34,7 @@ from .settings_store import (
     write_readiness,
 )
 from .speech import SpeechEngine, make_speech_engine
-from .theme import APP_STYLESHEET
+from .theme import APP_STYLESHEET, make_tray_icon
 from .tray import FreefallTray
 
 
@@ -580,6 +582,14 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("Freefall")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(APP_STYLESHEET)
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    icon_candidates = [
+        *( [Path(meipass) / "packaging" / "windows" / "freefall.ico"] if meipass else [] ),
+        Path(__file__).resolve().parents[3] / "packaging" / "windows" / "freefall.ico",
+    ]
+    icon_path = next((p for p in icon_candidates if p.is_file()), None)
+    app.setWindowIcon(QIcon(str(icon_path)) if icon_path else make_tray_icon("ready"))
 
     controller = FreefallController(
         app,
