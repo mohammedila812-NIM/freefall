@@ -60,6 +60,7 @@ class SessionParams:
     pointer_tolerance: str = "standard"
     drawing_on: bool = True
     drawings_visible: bool = True
+    turbo: bool = False
 
     @classmethod
     def from_settings(
@@ -85,6 +86,7 @@ class SessionParams:
             pointer_tolerance=settings.pointer_tolerance,
             drawing_on=settings.drawing_on,
             drawings_visible=settings.drawings_visible,
+            turbo=settings.turbo,
         )
 
 
@@ -386,10 +388,14 @@ class _SessionWorker(QObject):
 
         if not self.params.blank_frames:
             loop = asyncio.get_running_loop()
-            move_threshold = 80.0 if self.params.pointer_tolerance == "assistive" else 24.0
+            move_threshold = (
+                80.0 if (self.params.turbo or self.params.pointer_tolerance == "assistive") else 24.0
+            )
 
             def on_input(kind: str, _keycode: int | None, at: float) -> None:
-                if self.params.mode not in ("drive", "dry-run"):
+                # Only interrupt on real takeover in Drive mode; Dry-run should not
+                # cancel itself when the user clicks or nudges their mouse.
+                if self.params.mode != "drive":
                     return
                 if not self._agent_busy or self._confirm_pending or self._takeover_sent:
                     return
@@ -449,6 +455,8 @@ class _SessionWorker(QObject):
                     caps.append("draw")
                     if self.params.drawings_visible and self.params.capture_mode == "screen":
                         caps.append("draw.visible")
+                if self.params.turbo:
+                    caps.append("turbo")
                 create_payload: dict[str, Any] = {
                     "client": "freefall-windows-gui/0.3.0",
                     "platform": "windows",
@@ -475,20 +483,24 @@ class _SessionWorker(QObject):
                 await ws.send(_envelope("session.create", create_payload))
 
                 capture_task: asyncio.Task | None = None
+                state_task: asyncio.Task | None = None
                 recv_task = asyncio.create_task(self._recv_loop(ws))
                 stop_task = asyncio.create_task(self._stop_event.wait())
                 try:
                     # Start capture once verified (handled in _recv_loop on session.created).
                     capture_task = asyncio.create_task(self._capture_loop())
+                    state_task = asyncio.create_task(self._client_state_loop())
                     done, pending = await asyncio.wait(
                         {recv_task, stop_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for task in pending:
                         task.cancel()
-                    if capture_task:
-                        capture_task.cancel()
-                    await asyncio.gather(*pending, *([capture_task] if capture_task else []), return_exceptions=True)
+                    for bg in (capture_task, state_task):
+                        if bg:
+                            bg.cancel()
+                    extra = [t for t in (capture_task, state_task) if t]
+                    await asyncio.gather(*pending, *extra, return_exceptions=True)
                     for task in done:
                         if not task.cancelled():
                             exc = task.exception()
@@ -575,8 +587,81 @@ class _SessionWorker(QObject):
                 self.ink_received.emit(data, mp)
             elif kind == "error":
                 self.error_received.emit(str(data.get("code", "error")), str(data.get("message", "")))
+            elif kind == "ax.query":
+                await self._handle_ax_query(data)
             elif kind == "computer.commands":
                 await self._handle_commands(data.get("cmds") or [])
+
+    async def _handle_ax_query(self, data: dict[str, Any]) -> None:
+        qid = str(data.get("query_id") or "")
+        if not qid:
+            return
+
+        def _probe() -> tuple[str | None, list[dict[str, Any]]]:
+            app_name: str | None = None
+            els: list[dict[str, Any]] = []
+            try:
+                from ..act import ax, focus
+
+                front = focus.make_front_app()
+                cur = front.current()
+                if cur is not None:
+                    app_name = cur.name
+                cx, cy = cursor_position()
+                chain = ax.element_chain(cx, cy, depth=3)
+                for e in chain:
+                    els.append(
+                        {
+                            "role": e.role or "element",
+                            "title": e.title or e.description or "",
+                            "x": float(e.x),
+                            "y": float(e.y),
+                            "w": float(e.w),
+                            "h": float(e.h),
+                        }
+                    )
+            except Exception:
+                pass
+            return app_name, els
+
+        app_name, elements = await asyncio.to_thread(_probe)
+        await self._send_json(
+            "ax.result",
+            {"query_id": qid, "app": app_name, "elements": elements, "windows": []},
+        )
+
+    async def _client_state_loop(self) -> None:
+        while not self._verified:
+            await asyncio.sleep(0.05)
+        last_sent: tuple[str | None, tuple[float, float]] | None = None
+        while True:
+            try:
+                x, y = cursor_position()
+                pt = (round(float(x), 1), round(float(y), 1))
+            except Exception:
+                pt = (0.0, 0.0)
+            front_name: str | None = None
+            if not self.params.blank_frames and self.params.capture_mode == "screen":
+                try:
+                    from ..act import focus
+
+                    cur = await asyncio.to_thread(lambda: focus.make_front_app().current())
+                    front_name = cur.name if cur else None
+                except Exception:
+                    front_name = None
+            sig = (front_name, pt)
+            if sig != last_sent:
+                last_sent = sig
+                await self._send_json(
+                    "client.state",
+                    {
+                        "held": [],
+                        "frontmost_app": front_name,
+                        "pointer": {"x": pt[0], "y": pt[1]},
+                        "drive_consent": bool(self.params.drive_consent),
+                    },
+                )
+            await asyncio.sleep(0.5)
 
     def _record_frame(self, frame: Frame) -> None:
         self._seq = max(self._seq, frame.seq)

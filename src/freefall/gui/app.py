@@ -124,6 +124,7 @@ class FreefallController(QObject):
         self.popover.ask_submitted.connect(lambda text: self.ask(text))
         self.popover.stop_requested.connect(self.stop_current)
         self.popover.mode_changed.connect(self.set_mode)
+        self.popover.turbo_toggled.connect(self.set_turbo)
         self.popover.retry_requested.connect(self.connect_brain)
         self.popover.confirm_replied.connect(self._on_popover_confirm)
         self.popover.open_settings_requested.connect(self.show_settings)
@@ -135,6 +136,7 @@ class FreefallController(QObject):
         if self.tray:
             self.tray.toggle_popover_requested.connect(self.toggle_popover)
             self.tray.mode_selected.connect(self.set_mode)
+            self.tray.turbo_toggled.connect(self.set_turbo)
             self.tray.stop_requested.connect(self.stop_current)
             self.tray.clear_drawings_requested.connect(self.buddy.clear_ink)
             self.tray.settings_requested.connect(self.show_settings)
@@ -214,6 +216,7 @@ class FreefallController(QObject):
         self._rebuild_speech()
         if self.tray:
             self.tray.set_mode(self.settings.mode)
+            self.tray.set_turbo(self.settings.turbo)
         if self.history_win and self.history_win.isVisible():
             self.history_win.refresh()
 
@@ -450,6 +453,13 @@ class FreefallController(QObject):
                 return
             self.settings.drive_consent = True
         self.settings.mode = mode
+        self.settings.save()
+        self._sync_ui()
+        if self._session_connected:
+            self.connect_brain()
+
+    def set_turbo(self, enabled: bool) -> None:
+        self.settings.turbo = bool(enabled)
         self.settings.save()
         self._sync_ui()
         if self._session_connected:

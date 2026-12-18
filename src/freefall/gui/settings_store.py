@@ -175,7 +175,9 @@ class GuiSettings:
     private_app: str = ""
     drive_consent: bool = False
     confirm_risky: bool = True
-    countdown: int = 3
+    turbo: bool = False
+    countdown: int = 20
+    settings_version: int = 2
     auto_start_brain: bool = True
     brain_url: str = "ws://127.0.0.1:8765/v1/session"
     talk_shortcut: str = "Ctrl+Space"
@@ -229,7 +231,11 @@ class GuiSettings:
                 if isinstance(val, str):
                     clean[key] = val
         inst = cls(**clean)
-        inst.countdown = max(1, min(10, inst.countdown))
+        raw_version = raw.get("settings_version", 1)
+        if (not isinstance(raw_version, int) or raw_version < 2) and inst.countdown == 3:
+            inst.countdown = 20
+        inst.settings_version = 2
+        inst.countdown = max(3, min(60, inst.countdown))
         if inst.mode not in ("dry-run", "background", "drive", "guide"):
             inst.mode = "background"
         if inst.capture_mode not in ("screen", "app"):

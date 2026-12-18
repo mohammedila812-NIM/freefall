@@ -34,6 +34,7 @@ class PopoverWindow(QWidget):
     ask_submitted = Signal(str)
     stop_requested = Signal()
     mode_changed = Signal(str)
+    turbo_toggled = Signal(bool)
     retry_requested = Signal()
     confirm_replied = Signal(str, bool)
     open_settings_requested = Signal()
@@ -141,6 +142,17 @@ class PopoverWindow(QWidget):
             self._mode_group.addButton(btn)
             self._mode_buttons[key] = btn
             mode_row.addWidget(btn, 1)
+        self._turbo_btn = QPushButton("Turbo")
+        self._turbo_btn.setCheckable(True)
+        self._turbo_btn.setToolTip(
+            "Turbo mode: decides autonomously with minimal restrictions (still asks before deleting, paying, or entering passwords)"
+        )
+        self._turbo_btn.setStyleSheet(
+            "QPushButton { padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:checked { background: #D97706; color: white; border-color: #D97706; }"
+        )
+        self._turbo_btn.toggled.connect(self.turbo_toggled)
+        mode_row.addWidget(self._turbo_btn)
         root.addLayout(mode_row)
 
         # Confirmation banner
@@ -248,6 +260,9 @@ class PopoverWindow(QWidget):
     def sync_settings(self, settings: GuiSettings, recipients: list[str]) -> None:
         if btn := self._mode_buttons.get(settings.mode):
             btn.setChecked(True)
+        self._turbo_btn.blockSignals(True)
+        self._turbo_btn.setChecked(bool(settings.turbo))
+        self._turbo_btn.blockSignals(False)
         drive_btn = self._mode_buttons.get("drive")
         if drive_btn:
             drive_btn.setToolTip(

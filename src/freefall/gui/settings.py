@@ -275,11 +275,18 @@ class SettingsDialog(QDialog):
         form.addRow(self._confirm_chk)
 
         self._countdown_spin = QSpinBox()
-        self._countdown_spin.setRange(1, 10)
+        self._countdown_spin.setRange(3, 60)
         self._countdown_spin.setSuffix(" s")
         self._countdown_spin.setValue(self.settings.countdown)
         self._countdown_spin.valueChanged.connect(self._on_countdown_changed)
         form.addRow("Confirmation timeout:", self._countdown_spin)
+
+        self._turbo_chk = QCheckBox(
+            "Turbo mode (decide autonomously; only guard deletes, payments & passwords)"
+        )
+        self._turbo_chk.setChecked(self.settings.turbo)
+        self._turbo_chk.toggled.connect(self._on_turbo_toggled)
+        form.addRow("Autonomy:", self._turbo_chk)
 
         self._drive_chk = QCheckBox("Allow Drive mode (controls real mouse and keyboard)")
         self._drive_chk.setChecked(self.settings.drive_consent)
@@ -550,6 +557,12 @@ class SettingsDialog(QDialog):
         self.settings.countdown = value
         self.settings.save()
         self.settings_changed.emit()
+
+    def _on_turbo_toggled(self, checked: bool) -> None:
+        self.settings.turbo = checked
+        self.settings.save()
+        self.settings_changed.emit()
+        self.capture_changed.emit()
 
     def _on_drive_toggled(self, checked: bool) -> None:
         self.settings.drive_consent = checked
