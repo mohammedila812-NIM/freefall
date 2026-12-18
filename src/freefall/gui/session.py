@@ -1,0 +1,618 @@
+"""Qt-to-asyncio WebSocket session bridge matching FreefallClient/ClientSession.swift."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import struct
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+from PySide6.QtCore import QObject, QThread, Signal
+
+from ..act.backend import make_input_backend
+from ..act.executor import Executor
+from ..act.interrupt import UserInputMonitor
+from ..act.mapping import Mapping
+from ..capture.backends import MSSBackend
+from ..capture.displays import cursor_position, list_displays
+from ..capture.gate import ChangeGate, encode_jpeg
+from ..clock import SessionClock
+from ..commands import parse_line
+from ..config import ws_proxy
+from ..safety.killswitch import KillSwitch
+from ..types import Frame
+from .keystore import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, owner_proof, proofs_match
+from .settings_store import GuiSettings, effective_mode
+
+MEDIA_HEADER = struct.Struct(">BdI")
+KIND_JPEG = 1
+KIND_PCM16 = 2
+
+
+@dataclass(frozen=True)
+class SessionParams:
+    brain_url: str
+    mode: str
+    drive_consent: bool
+    confirm_risky: bool
+    capture_mode: str
+    private_app: str
+    owner_token: str | None = None
+    blank_frames: bool = False
+    fps: float = 4.0
+    max_edge: int = 1280
+    jpeg_quality: int = 70
+    pointer_tolerance: str = "standard"
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: GuiSettings,
+        *,
+        brain_url: str,
+        owner_token: str | None,
+        forced_mode: str | None = None,
+        blank_frames: bool = False,
+    ) -> "SessionParams":
+        requested = forced_mode or settings.mode
+        mode = effective_mode(requested, settings.provider, settings.drive_consent)
+        return cls(
+            brain_url=brain_url,
+            mode=mode,
+            drive_consent=settings.drive_consent,
+            confirm_risky=settings.confirm_risky,
+            capture_mode=settings.capture_mode,
+            private_app=settings.private_app,
+            owner_token=owner_token,
+            blank_frames=blank_frames,
+            pointer_tolerance=settings.pointer_tolerance,
+        )
+
+
+def _envelope(kind: str, data: dict[str, Any], session_id: str | None = None) -> str:
+    return json.dumps(
+        {
+            "type": kind,
+            "id": "evt_" + uuid.uuid4().hex[:20],
+            "session": session_id,
+            "ts": time.time(),
+            "data": data,
+        },
+        separators=(",", ":"),
+    )
+
+
+def _blank_gray_frame(seq: int, ts: float) -> Frame:
+    img = Image.new("RGB", (320, 200), (48, 52, 56))
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=60)
+    return Frame(jpeg=buf.getvalue(), width=320, height=200, t=ts, seq=seq)
+
+
+def _target_window_rect(target_app: str) -> tuple[int, int, int, int] | None:
+    """Return physical (left, top, right, bottom) of `target_app`'s topmost visible window on Windows."""
+    if sys.platform != "win32" or not target_app.strip():
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    needle = target_app.strip().lower().removesuffix(".exe")
+    found: list[tuple[int, int, int, int]] = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or user32.GetWindow(hwnd, 4):
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return True
+        exe_stem = ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if handle:
+            try:
+                size = wintypes.DWORD(512)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    exe_stem = Path(buf.value).stem.lower()
+            finally:
+                kernel32.CloseHandle(handle)
+        n = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if n > 0:
+            tbuf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, tbuf, n + 1)
+            title = tbuf.value.strip().lower()
+        if exe_stem == needle or (title and needle in title):
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)) and rect.right > rect.left and rect.bottom > rect.top:
+                found.append((rect.left, rect.top, rect.right, rect.bottom))
+                return False
+        return True
+
+    user32.EnumWindows(enum_proc(cb), 0)
+    return found[0] if found else None
+
+
+class _SessionWorker(QObject):
+    """Runs the WebSocket session, frame capture, and command execution in a QThread."""
+
+    connected = Signal(dict)
+    disconnected = Signal(str)
+    label_updated = Signal(str)
+    task_updated = Signal(dict)
+    say_received = Signal(str)
+    confirm_requested = Signal(dict)
+    clock_reported = Signal(dict)
+    error_received = Signal(str, str)
+    capture_status = Signal(bool)
+
+    def __init__(self, params: SessionParams) -> None:
+        super().__init__()
+        self.params = params
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._ws = None
+        self._session_id: str | None = None
+        self._verified = False
+        self._expected_brain_proof: str | None = None
+        self._seq = 0
+        self._audio_seq = 0
+        self._latest_frame: Frame | None = None
+        self._dry_exec: Executor | None = None
+        self._live_exec: Executor | None = None
+        self._killswitch = KillSwitch()
+        self._monitor: UserInputMonitor | None = None
+        self._mic_stream = None
+        self._mic_lock = threading.Lock()
+        self._ready = threading.Event()
+
+    def run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._stop_event = asyncio.Event()
+        self._ready.set()
+        try:
+            loop.run_until_complete(self._main())
+        except Exception as exc:
+            self.disconnected.emit(str(exc))
+        finally:
+            self._stop_mic()
+            if self._monitor is not None:
+                try:
+                    self._monitor.stop()
+                except Exception:
+                    pass
+                self._monitor = None
+            loop.close()
+
+    def request_stop(self) -> None:
+        self._ready.wait(timeout=1.0)
+        if self._loop and self._stop_event:
+            self._loop.call_soon_threadsafe(self._stop_event.set)
+
+    def send_text(self, text: str, replay: bool = False) -> None:
+        if not self._loop:
+            return
+        pt = None
+        try:
+            x, y = cursor_position()
+            pt = {"x": x, "y": y}
+        except Exception:
+            pass
+        payload = {"text": text, "replay": replay}
+        if pt:
+            payload["pointer"] = pt
+        self._loop.call_soon_threadsafe(
+            lambda: asyncio.create_task(self._send_json("input.text.append", payload))
+        )
+
+    def send_user_stop(self) -> None:
+        if not self._loop:
+            return
+
+        def _do() -> None:
+            self._killswitch.trigger("stopped by user")
+            if self._live_exec:
+                self._live_exec.release_all()
+            asyncio.create_task(self._send_json("computer.input.nack", {"reason": "user_stop"}))
+
+        self._loop.call_soon_threadsafe(_do)
+
+    def reply_confirm(self, confirm_id: str, approved: bool) -> None:
+        if not self._loop:
+            return
+        self._loop.call_soon_threadsafe(
+            lambda: asyncio.create_task(
+                self._send_json("confirm.reply", {"confirm_id": confirm_id, "approved": bool(approved)})
+            )
+        )
+
+    def start_audio(self) -> tuple[bool, str | None]:
+        """Start streaming microphone PCM16 chunks at 16 kHz mono. Returns `(ok, error)`."""
+        try:
+            import sounddevice as sd
+        except ImportError:
+            return False, "Microphone requires freefall[voice] (sounddevice). Type your request instead."
+        if not self._loop or not self._verified:
+            return False, "Not connected to the brain yet."
+
+        with self._mic_lock:
+            if self._mic_stream is not None:
+                return True, None
+            loop = self._loop
+
+            def cb(indata, frames, _t, _status) -> None:
+                pcm = bytes(indata)
+                loop.call_soon_threadsafe(lambda data=pcm: asyncio.create_task(self._send_media(KIND_PCM16, data)))
+
+            try:
+                stream = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480, callback=cb)
+                stream.start()
+                self._mic_stream = stream
+                return True, None
+            except Exception as exc:
+                return False, f"Microphone error: {exc}"
+
+    def stop_audio(self) -> None:
+        self._stop_mic()
+        if not self._loop:
+            return
+        pt = None
+        try:
+            x, y = cursor_position()
+            pt = {"x": x, "y": y}
+        except Exception:
+            pass
+        payload = {"pointer": pt} if pt else {}
+        self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self._send_json("input.audio.end", payload)))
+
+    def _stop_mic(self) -> None:
+        with self._mic_lock:
+            stream, self._mic_stream = self._mic_stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    async def _send_json(self, kind: str, data: dict[str, Any]) -> None:
+        if self._ws is None:
+            return
+        try:
+            await self._ws.send(_envelope(kind, data, self._session_id))
+        except Exception:
+            pass
+
+    async def _send_media(self, kind: int, payload: bytes) -> None:
+        if self._ws is None or not self._verified:
+            return
+        if kind == KIND_JPEG:
+            self._seq += 1
+            seq = self._seq
+        else:
+            self._audio_seq += 1
+            seq = self._audio_seq
+        pkt = MEDIA_HEADER.pack(kind, time.monotonic(), seq) + payload
+        try:
+            await self._ws.send(pkt)
+        except Exception:
+            pass
+
+    async def _main(self) -> None:
+        from websockets.asyncio.client import connect
+
+        clock = SessionClock()
+        self._dry_exec = Executor(make_input_backend(False), clock, self._killswitch, live=False)
+        self._live_exec = Executor(make_input_backend(True), clock, self._killswitch, live=True)
+
+        if not self.params.blank_frames and self.params.mode in ("drive", "dry-run"):
+            loop = asyncio.get_running_loop()
+
+            def on_input(kind: str, _keycode: int | None, _at: float) -> None:
+                if self.params.mode in ("drive", "dry-run"):
+                    loop.call_soon_threadsafe(
+                        lambda: asyncio.create_task(self._send_json("computer.input.nack", {"reason": f"user_{kind}"}))
+                    )
+
+            def on_kill() -> None:
+                loop.call_soon_threadsafe(self.send_user_stop)
+
+            self._monitor = UserInputMonitor(self._killswitch, on_user_input=on_input, on_kill=on_kill).start()
+
+        try:
+            async with connect(
+                self.params.brain_url,
+                proxy=ws_proxy(self.params.brain_url),
+                max_size=16 << 20,
+            ) as ws:
+                self._ws = ws
+                displays = []
+                try:
+                    for d in list_displays():
+                        displays.append(
+                            {
+                                "id": int(d.display_id),
+                                "width_pt": float(d.width_pt),
+                                "height_pt": float(d.height_pt),
+                                "scale": float(d.scale),
+                                "origin": [float(d.x), float(d.y)],
+                            }
+                        )
+                except Exception:
+                    pass
+                if not displays:
+                    displays = [{"id": 1, "width_pt": 1280.0, "height_pt": 720.0, "scale": 1.0, "origin": [0.0, 0.0]}]
+
+                mode = self.params.mode
+                modes = ["dry-run"] if mode == "dry-run" else ["dry-run", mode]
+                create_payload: dict[str, Any] = {
+                    "client": "freefall-windows-gui/0.3.0",
+                    "platform": "windows",
+                    "displays": displays,
+                    "modes": modes,
+                    "mode": mode,
+                    "input_backend": "windows",
+                    "capture": self.params.capture_mode,
+                    "target_app": (self.params.private_app or None) if self.params.capture_mode == "app" else None,
+                    "drive_consent": bool(self.params.drive_consent),
+                    "confirmations": bool(self.params.confirm_risky),
+                    "capabilities": ["ax.query"],
+                }
+                if self.params.owner_token:
+                    nonce = secrets.token_hex(32)
+                    create_payload["owner_nonce"] = nonce
+                    create_payload["owner_proof"] = owner_proof(self.params.owner_token, OWNER_APP_ROLE, nonce)
+                    self._expected_brain_proof = owner_proof(self.params.owner_token, OWNER_BRAIN_ROLE, nonce)
+                    self._verified = False
+                else:
+                    self._expected_brain_proof = None
+                    self._verified = True
+
+                await ws.send(_envelope("session.create", create_payload))
+
+                capture_task: asyncio.Task | None = None
+                recv_task = asyncio.create_task(self._recv_loop(ws))
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                try:
+                    # Start capture once verified (handled in _recv_loop on session.created).
+                    capture_task = asyncio.create_task(self._capture_loop())
+                    done, pending = await asyncio.wait(
+                        {recv_task, stop_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if capture_task:
+                        capture_task.cancel()
+                    await asyncio.gather(*pending, *( [capture_task] if capture_task else [] ), return_exceptions=True)
+                finally:
+                    self._ws = None
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self.disconnected.emit(str(exc))
+            return
+        self.disconnected.emit("Session closed.")
+
+    async def _recv_loop(self, ws) -> None:
+        async for raw in ws:
+            if isinstance(raw, bytes):
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            kind = msg.get("type")
+            data = msg.get("data") or {}
+            if kind == "session.created":
+                if self._expected_brain_proof is not None:
+                    got = data.get("owner_proof")
+                    if not isinstance(got, str) or not proofs_match(got, self._expected_brain_proof):
+                        self.error_received.emit("owner_unverified", "Brain failed owner verification.")
+                        await ws.close()
+                        return
+                self._verified = True
+                self._session_id = data.get("session")
+                self.connected.emit(data)
+                continue
+            if not self._verified:
+                continue
+            if kind == "computer.label.updated":
+                self.label_updated.emit(str(data.get("label", "Idle")))
+            elif kind == "task.updated":
+                self.task_updated.emit(data)
+            elif kind == "say":
+                self.say_received.emit(str(data.get("text", "")))
+            elif kind == "confirm.request":
+                self.confirm_requested.emit(data)
+            elif kind == "clock.report":
+                self.clock_reported.emit(data)
+            elif kind == "error":
+                self.error_received.emit(str(data.get("code", "error")), str(data.get("message", "")))
+            elif kind == "computer.commands":
+                await self._handle_commands(data.get("cmds") or [])
+
+    async def _handle_commands(self, cmds: list[dict[str, Any]]) -> None:
+        results = []
+        for item in cmds:
+            cmd_id = item.get("cmd_id")
+            line = str(item.get("line", ""))
+            mode = str(item.get("mode", self.params.mode))
+            parsed = parse_line(line)
+            ok = True
+            err: str | None = None
+            if parsed is None or not hasattr(parsed, "verb"):
+                ok = False
+                err = getattr(parsed, "reason", "unrecognized command")
+            else:
+                use_live = mode in ("drive", "background") and self.params.mode != "guide"
+                ex = self._live_exec if use_live else self._dry_exec
+                if ex is None:
+                    ok = False
+                    err = "executor unavailable"
+                else:
+                    ex.live = use_live
+                    res = await ex.execute(parsed, self._latest_frame)
+                    ok = res.error is None
+                    err = res.error
+            out: dict[str, Any] = {"cmd_id": cmd_id, "at": time.monotonic(), "ok": ok}
+            if err:
+                out["error"] = err
+            results.append(out)
+        await self._send_json("computer.command.results", {"results": results})
+
+    async def _capture_loop(self) -> None:
+        while not self._verified:
+            await asyncio.sleep(0.05)
+
+        if self.params.blank_frames:
+            seq = 0
+            while True:
+                seq += 1
+                frame = _blank_gray_frame(seq, time.monotonic())
+                self._latest_frame = frame
+                self.capture_status.emit(True)
+                await self._send_media(KIND_JPEG, frame.jpeg)
+                await asyncio.sleep(0.5)
+
+        try:
+            displays = list_displays()
+            display = displays[0] if displays else None
+            backend = MSSBackend()
+        except Exception as exc:
+            self.capture_status.emit(False)
+            self.error_received.emit("capture_failed", f"Screen capture unavailable: {exc}")
+            return
+
+        if display is None:
+            self.capture_status.emit(False)
+            self.error_received.emit("capture_failed", "No active display found.")
+            return
+
+        gate = ChangeGate(threshold=1.5, heartbeat_s=2.0)
+        period = 1.0 / max(0.5, self.params.fps)
+        while True:
+            t0 = time.monotonic()
+            try:
+                if self.params.capture_mode == "app" and self.params.private_app:
+                    rect = _target_window_rect(self.params.private_app)
+                    if rect is None:
+                        await asyncio.sleep(0.5)
+                        continue
+                    img = await asyncio.to_thread(backend.grab, display, self.params.max_edge)
+                    # Mask outside target window when in Private mode.
+                    l, t, r, b = rect
+                    scale_x = img.width / max(1.0, display.width_pt)
+                    scale_y = img.height / max(1.0, display.height_pt)
+                    bx0 = max(0, int((l - display.x) * scale_x))
+                    by0 = max(0, int((t - display.y) * scale_y))
+                    bx1 = min(img.width, int((r - display.x) * scale_x))
+                    by1 = min(img.height, int((b - display.y) * scale_y))
+                    masked = Image.new("RGB", img.size, (0, 0, 0))
+                    if bx1 > bx0 and by1 > by0:
+                        masked.paste(img.crop((bx0, by0, bx1, by1)), (bx0, by0))
+                    img = masked
+                else:
+                    img = await asyncio.to_thread(backend.grab, display, self.params.max_edge)
+                keep, _changed, _score = gate.check(img, t0)
+                self.capture_status.emit(True)
+                if keep:
+                    jpeg = encode_jpeg(img, self.params.jpeg_quality)
+                    frame = Frame(
+                        jpeg=jpeg,
+                        width=img.width,
+                        height=img.height,
+                        t=t0,
+                        seq=self._seq + 1,
+                        meta={"display": display.display_id, "mapping": Mapping.from_display(img.width, img.height, display)},
+                    )
+                    self._latest_frame = frame
+                    await self._send_media(KIND_JPEG, jpeg)
+            except Exception as exc:
+                self.capture_status.emit(False)
+                self.error_received.emit("capture_failed", f"Screen capture error: {exc}")
+                await asyncio.sleep(1.0)
+            elapsed = time.monotonic() - t0
+            await asyncio.sleep(max(0.05, period - elapsed))
+
+
+class BrainSessionBridge(QObject):
+    """Main-thread Qt facade managing a `_SessionWorker` inside a `QThread`."""
+
+    connected = Signal(dict)
+    disconnected = Signal(str)
+    label_updated = Signal(str)
+    task_updated = Signal(dict)
+    say_received = Signal(str)
+    confirm_requested = Signal(dict)
+    clock_reported = Signal(dict)
+    error_received = Signal(str, str)
+    capture_status = Signal(bool)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._thread: QThread | None = None
+        self._worker: _SessionWorker | None = None
+
+    def start(self, params: SessionParams) -> None:
+        self.stop()
+        thread = QThread(self)
+        worker = _SessionWorker(params)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.connected.connect(self.connected)
+        worker.disconnected.connect(self.disconnected)
+        worker.label_updated.connect(self.label_updated)
+        worker.task_updated.connect(self.task_updated)
+        worker.say_received.connect(self.say_received)
+        worker.confirm_requested.connect(self.confirm_requested)
+        worker.clock_reported.connect(self.clock_reported)
+        worker.error_received.connect(self.error_received)
+        worker.capture_status.connect(self.capture_status)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+
+    def stop(self) -> None:
+        worker, self._worker = self._worker, None
+        thread, self._thread = self._thread, None
+        if worker is not None:
+            worker.request_stop()
+        if thread is not None:
+            thread.quit()
+            thread.wait(3000)
+
+    def send_text(self, text: str, replay: bool = False) -> None:
+        if self._worker:
+            self._worker.send_text(text, replay=replay)
+
+    def send_user_stop(self) -> None:
+        if self._worker:
+            self._worker.send_user_stop()
+
+    def reply_confirm(self, confirm_id: str, approved: bool) -> None:
+        if self._worker:
+            self._worker.reply_confirm(confirm_id, approved)
+
+    def start_audio(self) -> tuple[bool, str | None]:
+        if not self._worker:
+            return False, "Not connected."
+        return self._worker.start_audio()
+
+    def stop_audio(self) -> None:
+        if self._worker:
+            self._worker.stop_audio()
