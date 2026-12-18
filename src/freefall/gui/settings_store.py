@@ -15,6 +15,7 @@ from typing import Any
 from platformdirs import user_data_dir, user_log_dir
 
 from .. import app_status
+from ..act.executor import parse_app_waits
 from ..first_model import default_model as pick_default_model
 
 
@@ -196,6 +197,11 @@ class GuiSettings:
     voice_name: str = ""
     voice_rate: float = 0.5
     pointer_tolerance: str = "standard"
+    min_click_wait_ms: int = 150
+    custom_app_waits: str = "chrome.exe=400, msedge.exe=400, brave.exe=400, explorer.exe=300, code.exe=350"
+    visual_checks: bool = True
+    uia_click_snap: bool = True
+    capture_max_edge: int = 1920
     onboarded: bool = False
     onboarding_step: int = 0
     disclosure_recipients: list[str] | None = None
@@ -247,6 +253,8 @@ class GuiSettings:
         if inst.buddy_speed not in ("slow", "normal", "fast"):
             inst.buddy_speed = "normal"
         inst.voice_rate = max(0.0, min(1.0, inst.voice_rate))
+        inst.min_click_wait_ms = max(0, min(2000, inst.min_click_wait_ms))
+        inst.capture_max_edge = max(1024, min(2560, inst.capture_max_edge))
         return inst
 
     def save(self, path: Path | None = None) -> None:
@@ -260,8 +268,24 @@ class GuiSettings:
     def voice_kept_local(self) -> bool:
         return self.voice_local or bool(self.speech_model)
 
+    def parsed_app_waits(self) -> dict[str, int]:
+        return parse_app_waits(self.custom_app_waits)
+
+    def visual_decider_spec(self) -> str | None:
+        if not self.visual_checks:
+            return None
+        vendor = provider_spec(self.provider).vendor
+        if vendor in ("gemini", "openrouter", "anthropic", "deepseek"):
+            return f"structured:{self.spec}"
+        if vendor == "openai":
+            return "openai:gpt-6-luna"
+        return None
+
     def serve_arguments(self) -> list[str]:
         args: list[str] = []
+        decider = self.visual_decider_spec()
+        if decider:
+            args += ["--decider", decider]
         if self.speech_model:
             args += ["--stt", self.speech_model]
         elif self.voice_local:
@@ -288,7 +312,10 @@ def compute_recipients(
         specs.extend(s for s in brain_specs if s)
     out: list[str] = []
     for spec in specs:
-        vendor = spec.partition(":")[0].strip().lower()
+        cleaned = spec.strip()
+        if cleaned.lower().startswith("structured:"):
+            cleaned = cleaned.split(":", 1)[1]
+        vendor = cleaned.partition(":")[0].strip().lower()
         label = _VENDOR_COMPANIES.get(vendor, vendor)
         if label and label != "Demo (offline)" and label not in out:
             out.append(label)

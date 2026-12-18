@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ from ..act.executor import Executor
 from ..act.interrupt import UserInputMonitor
 from ..act.mapping import Mapping
 from ..capture.backends import MSSBackend
+from ..capture.coord_calibrator import snap_to_uia_center
 from ..capture.displays import cursor_position, list_displays
 from ..capture.gate import ChangeGate, encode_jpeg
 from ..clock import SessionClock
@@ -55,12 +56,16 @@ class SessionParams:
     owner_token: str | None = None
     blank_frames: bool = False
     fps: float = 4.0
-    max_edge: int = 1280
+    max_edge: int = 1920
     jpeg_quality: int = 70
     pointer_tolerance: str = "standard"
     drawing_on: bool = True
     drawings_visible: bool = True
     turbo: bool = False
+    min_click_wait_ms: int = 150
+    custom_app_waits: dict[str, int] = field(default_factory=dict)
+    visual_checks: bool = True
+    uia_click_snap: bool = True
 
     @classmethod
     def from_settings(
@@ -83,10 +88,15 @@ class SessionParams:
             private_app=settings.private_app,
             owner_token=owner_token,
             blank_frames=blank_frames,
+            max_edge=settings.capture_max_edge,
             pointer_tolerance=settings.pointer_tolerance,
             drawing_on=settings.drawing_on,
             drawings_visible=settings.drawings_visible,
             turbo=settings.turbo,
+            min_click_wait_ms=settings.min_click_wait_ms,
+            custom_app_waits=settings.parsed_app_waits(),
+            visual_checks=settings.visual_checks,
+            uia_click_snap=settings.uia_click_snap,
         )
 
 
@@ -182,6 +192,9 @@ class _SessionWorker(QObject):
         self.params = params
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
+        self._capture_now_event: asyncio.Event | None = None
+        self._force_capture = False
+        self._front_app_name: str | None = None
         self._ws = None
         self._session_id: str | None = None
         self._verified = False
@@ -208,6 +221,7 @@ class _SessionWorker(QObject):
         asyncio.set_event_loop(loop)
         self._loop = loop
         self._stop_event = asyncio.Event()
+        self._capture_now_event = asyncio.Event()
         self._ready.set()
         try:
             loop.run_until_complete(self._main())
@@ -385,6 +399,12 @@ class _SessionWorker(QObject):
         clock = SessionClock()
         self._dry_exec = Executor(make_input_backend(False), clock, self._killswitch, live=False)
         self._live_exec = Executor(make_input_backend(True), clock, self._killswitch, live=True)
+        self._live_exec.click_hold_ms = 25
+        self._live_exec.post_click_wait_ms = max(0, int(self.params.min_click_wait_ms))
+        self._live_exec.app_waits_ms = dict(self.params.custom_app_waits)
+        self._live_exec.front_app_fn = lambda: self._front_app_name
+        if self.params.uia_click_snap:
+            self._live_exec.pointer_snap_fn = snap_to_uia_center
 
         if not self.params.blank_frames:
             loop = asyncio.get_running_loop()
@@ -647,6 +667,7 @@ class _SessionWorker(QObject):
 
                     cur = await asyncio.to_thread(lambda: focus.make_front_app().current())
                     front_name = cur.name if cur else None
+                    self._front_app_name = front_name
                 except Exception:
                     front_name = None
             sig = (front_name, pt)
@@ -717,6 +738,9 @@ class _SessionWorker(QObject):
                     res = await ex.execute(parsed, self._latest_frame)
                     ok = res.error is None
                     err = res.error
+                    if use_live and ok and self._capture_now_event is not None:
+                        self._force_capture = True
+                        self._capture_now_event.set()
             out: dict[str, Any] = {"cmd_id": cmd_id, "at": time.monotonic(), "ok": ok}
             if err:
                 out["error"] = err
@@ -777,8 +801,10 @@ class _SessionWorker(QObject):
                 else:
                     img = await asyncio.to_thread(backend.grab, display, self.params.max_edge)
                 keep, _changed, _score = gate.check(img, t0)
+                force_send = self._force_capture
+                self._force_capture = False
                 self.capture_status.emit(True)
-                if keep:
+                if keep or force_send:
                     jpeg = encode_jpeg(img, self.params.jpeg_quality)
                     frame = Frame(
                         jpeg=jpeg,
@@ -795,7 +821,15 @@ class _SessionWorker(QObject):
                 self.error_received.emit(_ERR_CAPTURE_FAILED, f"Screen capture error: {exc}")
                 await asyncio.sleep(1.0)
             elapsed = time.monotonic() - t0
-            await asyncio.sleep(max(0.05, period - elapsed))
+            sleep_for = max(0.05, period - elapsed)
+            if self._capture_now_event is not None:
+                self._capture_now_event.clear()
+                try:
+                    await asyncio.wait_for(self._capture_now_event.wait(), timeout=sleep_for)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(sleep_for)
 
 
 class BrainSessionBridge(QObject):

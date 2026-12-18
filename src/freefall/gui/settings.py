@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from .. import __version__, app_status
 from ..app_notes import AppNotes, AppNotesError
 from ..audio import local_speech
+from ..capture.coord_calibrator import calibrated_coords_path, launch_calibrator, load_calibrated_points
 from ..cli import _running_apps
 from ..config import load_config
 from . import autostart, speech
@@ -303,6 +304,54 @@ class SettingsDialog(QDialog):
 
         form.addRow("Emergency stop:", QLabel("Esc twice within 1 second (always active)"))
         lay.addWidget(box)
+
+        timing_box = QGroupBox("Timing, Visual Verification & Accuracy")
+        tform = QFormLayout(timing_box)
+
+        self._min_wait_spin = QSpinBox()
+        self._min_wait_spin.setRange(0, 2000)
+        self._min_wait_spin.setSingleStep(50)
+        self._min_wait_spin.setSuffix(" ms")
+        self._min_wait_spin.setValue(self.settings.min_click_wait_ms)
+        self._min_wait_spin.valueChanged.connect(self._on_min_wait_changed)
+        tform.addRow("Minimum wait per click:", self._min_wait_spin)
+
+        self._app_waits_edit = QLineEdit(self.settings.custom_app_waits)
+        self._app_waits_edit.setPlaceholderText("chrome.exe=400, msedge.exe=400, explorer.exe=300")
+        self._app_waits_edit.editingFinished.connect(self._on_app_waits_changed)
+        tform.addRow("Custom app/process waits:", self._app_waits_edit)
+
+        self._visual_chk = QCheckBox("Verify clicks & completion visually (multimodal step check)")
+        self._visual_chk.setChecked(self.settings.visual_checks)
+        self._visual_chk.toggled.connect(self._on_visual_checks_toggled)
+        tform.addRow(self._visual_chk)
+
+        self._snap_chk = QCheckBox("Snap clicks to UI control center (Windows UIA)")
+        self._snap_chk.setChecked(self.settings.uia_click_snap)
+        self._snap_chk.toggled.connect(self._on_uia_snap_toggled)
+        tform.addRow(self._snap_chk)
+
+        self._edge_combo = QComboBox()
+        self._edge_combo.addItem("1920 px (Native 1:1 sharpness)", 1920)
+        self._edge_combo.addItem("1280 px (Fast)", 1280)
+        eidx = max(0, self._edge_combo.findData(self.settings.capture_max_edge))
+        self._edge_combo.setCurrentIndex(eidx)
+        self._edge_combo.currentIndexChanged.connect(self._on_max_edge_changed)
+        tform.addRow("Capture precision:", self._edge_combo)
+
+        cal_row = QHBoxLayout()
+        cal_btn = QPushButton("Calibrate Coordinates (screen-coord-tool)…")
+        cal_btn.clicked.connect(self._on_calibrate_clicked)
+        cal_pins = len(load_calibrated_points())
+        self._cal_status = QLabel(
+            f"{cal_pins} pinned landmark(s)" if cal_pins else f"Optional ({calibrated_coords_path().name})"
+        )
+        self._cal_status.setStyleSheet(f"color: {INK_MUTED}; font-size: 12px;")
+        cal_row.addWidget(cal_btn)
+        cal_row.addWidget(self._cal_status, 1)
+        tform.addRow("Coordinate tool:", cal_row)
+
+        lay.addWidget(timing_box)
         lay.addStretch(1)
         self._stack.addWidget(page)
 
@@ -573,6 +622,35 @@ class SettingsDialog(QDialog):
         self.settings.pointer_tolerance = str(self._tol_combo.currentData())
         self.settings.save()
         self.capture_changed.emit()
+
+    def _on_min_wait_changed(self, value: int) -> None:
+        self.settings.min_click_wait_ms = int(value)
+        self.settings.save()
+        self.capture_changed.emit()
+
+    def _on_app_waits_changed(self) -> None:
+        self.settings.custom_app_waits = self._app_waits_edit.text().strip()
+        self.settings.save()
+        self.capture_changed.emit()
+
+    def _on_visual_checks_toggled(self, checked: bool) -> None:
+        self.settings.visual_checks = checked
+        self.settings.save()
+        self.brain_settings_changed.emit()
+
+    def _on_uia_snap_toggled(self, checked: bool) -> None:
+        self.settings.uia_click_snap = checked
+        self.settings.save()
+        self.capture_changed.emit()
+
+    def _on_max_edge_changed(self) -> None:
+        self.settings.capture_max_edge = int(self._edge_combo.currentData() or 1920)
+        self.settings.save()
+        self.capture_changed.emit()
+
+    def _on_calibrate_clicked(self) -> None:
+        _ok, msg = launch_calibrator()
+        self._cal_status.setText(msg)
 
     def _apply_shortcuts(self) -> None:
         talk = self._talk_edit.text().strip() or "Ctrl+Space"
