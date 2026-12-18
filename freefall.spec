@@ -1,13 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for Freefall Windows desktop app (`Freefall.exe`)."""
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 datas = collect_data_files("freefall") + [
     ("packaging/windows/freefall.ico", "packaging/windows"),
     ("assets/freefall-logo-light.png", "assets"),
     ("assets/freefall-logo-dark.png", "assets"),
 ]
+binaries = []
 
 hiddenimports = (
     collect_submodules("freefall")
@@ -27,13 +28,35 @@ hiddenimports = (
         "uvicorn.loops.auto",
         "uvicorn.protocols.http.auto",
         "uvicorn.protocols.websockets.auto",
+        "sounddevice",
     ]
 )
+
+for _pkg in ("onnx_asr", "onnxruntime"):
+    try:
+        _d, _b, _h = collect_all(_pkg)
+        datas += _d
+        binaries += _b
+        hiddenimports += _h
+    except Exception:
+        pass
+
+for _dist in ("onnx-asr", "onnxruntime", "numpy", "sounddevice"):
+    try:
+        datas += copy_metadata(_dist)
+    except Exception:
+        pass
+
+try:
+    datas += collect_data_files("_sounddevice_data")
+    hiddenimports.append("_sounddevice_data")
+except Exception:
+    pass
 
 a = Analysis(
     ["src/freefall/gui/launcher.py"],
     pathex=["src"],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

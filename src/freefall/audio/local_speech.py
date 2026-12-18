@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.metadata
+import importlib.util
 import locale
 import os
 import shutil
@@ -213,11 +214,15 @@ def runtime_available() -> bool:
     """Whether the `local-stt` extra is installed. pip and uv write INSTALLER
     after a package's files, so an interrupted install does not count."""
     try:
-        return all(
+        if all(
             importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy")
-        )
+        ):
+            return True
     except importlib.metadata.PackageNotFoundError:
-        return False
+        pass
+    if getattr(sys, "frozen", False):
+        return all(importlib.util.find_spec(m) is not None for m in ("onnx_asr", "onnxruntime", "numpy"))
+    return False
 
 
 def problem(spec: str) -> str | None:
