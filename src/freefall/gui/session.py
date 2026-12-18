@@ -36,6 +36,9 @@ from .settings_store import GuiSettings, effective_mode
 MEDIA_HEADER = struct.Struct(">BdI")
 KIND_JPEG = 1
 KIND_PCM16 = 2
+_CLOSED_REASON = "Session closed."
+_ERR_OWNER_UNVERIFIED = "owner_unverified"
+_ERR_CAPTURE_FAILED = "capture_failed"
 
 
 @dataclass(frozen=True)
@@ -427,7 +430,7 @@ class _SessionWorker(QObject):
         except Exception as exc:
             self.disconnected.emit(str(exc))
             return
-        self.disconnected.emit("Session closed.")
+        self.disconnected.emit(_CLOSED_REASON)
 
     async def _recv_loop(self, ws) -> None:
         async for raw in ws:
@@ -443,7 +446,7 @@ class _SessionWorker(QObject):
                 if self._expected_brain_proof is not None:
                     got = data.get("owner_proof")
                     if not isinstance(got, str) or not proofs_match(got, self._expected_brain_proof):
-                        self.error_received.emit("owner_unverified", "Brain failed owner verification.")
+                        self.error_received.emit(_ERR_OWNER_UNVERIFIED, "Brain failed owner verification.")
                         await ws.close()
                         return
                 self._verified = True
@@ -516,12 +519,12 @@ class _SessionWorker(QObject):
             backend = MSSBackend()
         except Exception as exc:
             self.capture_status.emit(False)
-            self.error_received.emit("capture_failed", f"Screen capture unavailable: {exc}")
+            self.error_received.emit(_ERR_CAPTURE_FAILED, f"Screen capture unavailable: {exc}")
             return
 
         if display is None:
             self.capture_status.emit(False)
-            self.error_received.emit("capture_failed", "No active display found.")
+            self.error_received.emit(_ERR_CAPTURE_FAILED, "No active display found.")
             return
 
         gate = ChangeGate(threshold=1.5, heartbeat_s=2.0)
@@ -565,7 +568,7 @@ class _SessionWorker(QObject):
                     await self._send_media(KIND_JPEG, jpeg)
             except Exception as exc:
                 self.capture_status.emit(False)
-                self.error_received.emit("capture_failed", f"Screen capture error: {exc}")
+                self.error_received.emit(_ERR_CAPTURE_FAILED, f"Screen capture error: {exc}")
                 await asyncio.sleep(1.0)
             elapsed = time.monotonic() - t0
             await asyncio.sleep(max(0.05, period - elapsed))
