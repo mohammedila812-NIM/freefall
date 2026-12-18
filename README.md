@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/walidboulanouar/freefall/actions/workflows/windows-ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/windows-ci.yml/badge.svg" alt="Windows CI"></a>
+  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/windows-release.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/windows-release.yml/badge.svg" alt="Windows Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Windows-preview-0078D4" alt="Windows preview">
@@ -341,6 +342,59 @@ Swift tests run offline (no capture, no microphone, no posted input; one test st
 
 ```bash
 cd app && ./scripts/test.sh                # use this rather than plain `swift test` with only the Command Line Tools
+```
+
+## Windows (10 / 11)
+
+Freefall also ships a native Windows 10/11 desktop shell built with PySide6 (`QSystemTrayIcon`, transparent always-on-top click-through companion & ink overlay, Windows UI Automation, `mss` capture, Windows Credential Manager via `keyring`, HKCU Run launch-at-login, and Windows SAPI + optional OpenAI TTS).
+
+### Install (Windows)
+
+From the [GitHub Releases](https://github.com/walidboulanouar/freefall/releases/latest) or a [Windows Release workflow](https://github.com/walidboulanouar/freefall/actions/workflows/windows-release.yml) run:
+
+- **Installer (recommended):** `Freefall-windows-x64-setup.exe` (per-user Inno Setup installer; installs to `%LOCALAPPDATA%\Programs\Freefall\Freefall.exe`, adds a Start Menu entry).
+- **Portable archive:** `Freefall-windows-x64.zip` (unzip anywhere and run `Freefall.exe`).
+
+From source (Python 3.11+ or 3.12 on Windows 10/11):
+
+```powershell
+git clone https://github.com/walidboulanouar/freefall.git
+cd freefall
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# Either install with pyproject.toml extras:
+pip install -e ".[dev,gui]"       # add ,voice for mic input: ".[dev,gui,voice]"
+
+# Or install pinned platform-marked dependencies from requirements.txt:
+pip install -r requirements.txt
+pip install --no-deps -e .
+```
+
+### Run (Windows)
+
+```powershell
+freefall gui                       # launch tray icon, onboarding wizard, and overlay
+freefall gui --show                # open the popover window immediately
+freefall doctor                    # verify Windows displays, UIA readiness, keys, and brain status
+freefall run --dry-run --text "scroll down" --provider fake:demo
+```
+
+- **Default Windows shortcuts:** hold **Ctrl+Space** for push-to-talk (falls back to **Ctrl+Shift+Space** if taken), press **Ctrl+Alt+Space** to toggle the popover, and press **Esc** twice within 1 second to stop all input immediately.
+- **Keys & config paths:** API keys are stored in **Windows Credential Manager** (`ai.freefall.app`), GUI settings/history/readiness live under `%APPDATA%\Freefall\`, and logs live in `%LOCALAPPDATA%\Freefall\Logs\brain.log`.
+
+### Build the Windows `.exe`
+
+GitHub Actions builds Windows artifacts automatically in [windows-release.yml](.github/workflows/windows-release.yml) on `v*` tags and manual `workflow_dispatch`. To build locally on Windows:
+
+```powershell
+pip install -e ".[gui]" pyinstaller
+pyinstaller --noconfirm --clean freefall.spec
+# Output bundle: dist\Freefall\Freefall.exe
+
+# Optional per-user installer with Inno Setup 6 (ISCC.exe):
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\freefall.iss
+# Output installer: dist\Freefall-windows-x64-setup.exe
 ```
 
 ## Use it from other agents (MCP)
