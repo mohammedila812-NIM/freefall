@@ -78,7 +78,7 @@ def test_gui_settings_roundtrip_and_validation(tmp_path):
     assert safe.provider == "OpenRouter"
     assert safe.mode == "background"
     assert safe.capture_mode == "screen"
-    assert safe.countdown == 10
+    assert safe.countdown == 60
 
 
 def test_effective_mode_clamping():
