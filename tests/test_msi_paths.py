@@ -44,7 +44,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     function Invoke-WebRequest { throw 'stopped before download' }
     try {
         $script = Join-Path $env:CHECKOUT 'clients\windows\packaging\build-msi.ps1'
-        & $script -PythonUrl offline -PythonSha256 ('0' * 64)
+        & $script -HostPython $env:HOST_PYTHON -PythonUrl offline -PythonSha256 ('0' * 64)
     } catch {
         if ($_.Exception.Message -ne 'stopped before download') { throw }
         exit 0
@@ -54,7 +54,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     subprocess.run(
         [shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
         cwd=tmp_path,
-        env={**os.environ, "CHECKOUT": str(root)},
+        env={**os.environ, "CHECKOUT": str(root), "HOST_PYTHON": sys.executable},
         check=True,
         timeout=30,
     )
